@@ -43,11 +43,15 @@ fn lists_the_largest_entry_first_and_the_total_last() {
     let (success, out, err) = run(root.path());
 
     assert!(success);
-    let ends: Vec<_> = out
+    // Every row starts its age at column 10 and its name at column 21.
+    let rows: Vec<_> = out
         .lines()
-        .map(|line| line.trim_start().split_once("  ").unwrap().1.trim_start())
+        .map(|line| (line[10..21].trim_end(), &line[21..]))
         .collect();
-    assert_eq!(ends, ["today  large/", "today  small", "total"]);
+    assert_eq!(
+        rows,
+        [("today", "large/"), ("today", "small"), ("", "total")]
+    );
     assert_eq!(err, "");
 }
 

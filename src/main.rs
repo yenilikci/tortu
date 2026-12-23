@@ -76,7 +76,7 @@ fn list(folder: &Path, out: &mut impl Write, notes: &mut impl Write) -> Result<(
     for entry in &entries {
         writeln!(
             out,
-            "{:>10}  {:>9}  {}{}",
+            "{:>8}  {:<9}  {}{}",
             format::size(entry.bytes),
             format::age(entry.modified, now),
             format::printable(&entry.name),
@@ -84,7 +84,7 @@ fn list(folder: &Path, out: &mut impl Write, notes: &mut impl Write) -> Result<(
         )?;
     }
     let total = entries.iter().map(|entry| entry.bytes).sum();
-    writeln!(out, "{:>10}  total", format::size(total))?;
+    writeln!(out, "{:>8}  {:<9}  total", format::size(total), "")?;
 
     if !skipped.is_empty() {
         writeln!(notes, "\nNot counted ({}):", skipped.len())?;

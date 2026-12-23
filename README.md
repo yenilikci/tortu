@@ -22,10 +22,10 @@ tortu scan ~/Downloads
 ```
 
 ```text
-    6.2 GB    3 years  backup-2023.zip
-    1.8 GB      today  meeting.mov
-  412.5 MB   4 months  photos/
-    8.4 GB  total
+  6.2 GB  3 years    backup-2023.zip
+  1.8 GB  today      meeting.mov
+412.5 MB  4 months   photos/
+  8.4 GB             total
 ```
 
 The list shows the space each entry takes on disk, largest first, and the time since the newest change inside it. Files with several hard links count once. Symbolic links and other disks are not followed. Anything that could not be read is listed at the end.
