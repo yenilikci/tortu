@@ -15,6 +15,9 @@ use std::{
 /// `st_blocks` counts 512-byte units, whatever the block size of the disk is.
 const BLOCK_BYTES: u64 = 512;
 
+/// Files and folders of at least this size are listed one by one.
+pub(crate) const LARGE_BYTES: u64 = 10_000_000;
+
 /// A direct child of the scanned folder, with everything inside it added up.
 #[derive(Debug)]
 pub(crate) struct Entry {
@@ -26,6 +29,15 @@ pub(crate) struct Entry {
     /// The newest change to a file inside. A folder's own date says only when
     /// an entry was last added or removed, so it counts only without files.
     pub(crate) modified: Option<SystemTime>,
+    /// The entry and everything inside it that takes [`LARGE_BYTES`] or more.
+    pub(crate) large: Vec<Large>,
+}
+
+/// A file or folder that takes at least [`LARGE_BYTES`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Large {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
 }
 
 /// Something the scan left out of the sizes.
@@ -82,6 +94,14 @@ struct Scanner {
     events: Sender<Event>,
 }
 
+/// A folder inside an entry, while the entry is measured.
+struct Folder {
+    path: PathBuf,
+    /// Index of the folder that contains this one.
+    parent: usize,
+    bytes: u64,
+}
+
 impl Scanner {
     fn new(device: u64, events: Sender<Event>) -> Self {
         Self {
@@ -104,38 +124,59 @@ impl Scanner {
     /// Adds up `item` and, for a folder, everything below it.
     fn measure(&mut self, item: &DirEntry, metadata: &Metadata) -> Result<Entry, Stopped> {
         let is_dir = metadata.is_dir();
-        let mut bytes = self.allocated(metadata);
         let mut newest = None;
-        // A list instead of recursion: deep folders must not overflow the stack.
-        let mut folders = Vec::new();
-        if is_dir {
-            folders.push(item.path());
-        }
-        while let Some(folder) = folders.pop() {
-            let items = match fs::read_dir(&folder) {
-                Ok(items) => items,
-                Err(error) => {
-                    self.skip_unreadable(folder, error)?;
-                    continue;
+        let mut large = Vec::new();
+        // The entry itself, then every folder below it. A list instead of
+        // recursion: deep folders must not overflow the stack.
+        let mut folders = vec![Folder {
+            path: item.path(),
+            parent: 0,
+            bytes: self.allocated(metadata),
+        }];
+        let mut index = 0;
+        while is_dir && index < folders.len() {
+            let path = folders[index].path.clone();
+            match fs::read_dir(&path) {
+                Ok(items) => {
+                    for item in items {
+                        let Some((item, metadata)) = self.inspect(&path, item)? else {
+                            continue;
+                        };
+                        let (path, bytes) = (item.path(), self.allocated(&metadata));
+                        if metadata.is_dir() {
+                            folders.push(Folder {
+                                path,
+                                parent: index,
+                                bytes,
+                            });
+                        } else {
+                            folders[index].bytes += bytes;
+                            newest = newest.max(metadata.modified().ok());
+                            if bytes >= LARGE_BYTES {
+                                large.push(Large { path, bytes });
+                            }
+                        }
+                    }
                 }
-            };
-            for item in items {
-                let Some((item, metadata)) = self.inspect(&folder, item)? else {
-                    continue;
-                };
-                bytes += self.allocated(&metadata);
-                if metadata.is_dir() {
-                    folders.push(item.path());
-                } else {
-                    newest = newest.max(metadata.modified().ok());
-                }
+                Err(error) => self.skip_unreadable(path, error)?,
             }
+            index += 1;
         }
+        // Every folder comes after its parent, so going backwards adds up all
+        // levels.
+        for index in (1..folders.len()).rev() {
+            let Folder { parent, bytes, .. } = folders[index];
+            folders[parent].bytes += bytes;
+        }
+        let bytes = folders[0].bytes;
+        let folders = folders.into_iter().filter(|it| it.bytes >= LARGE_BYTES);
+        large.extend(folders.map(|Folder { path, bytes, .. }| Large { path, bytes }));
         Ok(Entry {
             name: item.file_name(),
             is_dir,
             bytes,
             modified: newest.or_else(|| metadata.modified().ok()),
+            large,
         })
     }
 
@@ -254,6 +295,29 @@ mod tests {
         assert_eq!(entries[1].name, "video.mov");
         assert!(!entries[1].is_dir);
         assert_about(entries[1].bytes, MIB);
+    }
+
+    #[test]
+    fn lists_large_files_and_the_folders_that_hold_them() {
+        let root = tempdir().unwrap();
+        let at = |path| root.path().join(path);
+        fs::create_dir_all(at("work/old/tiny")).unwrap();
+        fill(&at("work/old/video"), 12 * MIB);
+        fill(&at("work/old/tiny/note"), MIB);
+        fill(&at("disk.img"), 11 * MIB);
+
+        let (entries, _) = scan(root.path());
+
+        let mut large: Vec<_> = entries.into_iter().flat_map(|entry| entry.large).collect();
+        large.sort();
+        let paths: Vec<_> = large.iter().map(|item| item.path.clone()).collect();
+        assert_eq!(
+            paths,
+            ["disk.img", "work", "work/old", "work/old/video"].map(at)
+        );
+        for (item, mib) in large.iter().zip([11, 13, 13, 12]) {
+            assert_about(item.bytes, mib * MIB);
+        }
     }
 
     #[test]

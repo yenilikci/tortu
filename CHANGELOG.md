@@ -7,3 +7,4 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `tortu scan` lists the entries of a folder by the space they take on disk.
+- `tortu record` saves one record a day of what is large in the home folder, and shows how the total changed.

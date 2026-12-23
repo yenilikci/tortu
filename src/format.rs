@@ -1,6 +1,6 @@
 //! Turns scan values into text that is safe to print.
 
-use std::{ffi::OsStr, time::SystemTime};
+use std::{cmp::Ordering, ffi::OsStr, time::SystemTime};
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
@@ -20,6 +20,16 @@ pub(crate) fn size(bytes: u64) -> String {
     }
     let tenths = bytes / (divisor / 10);
     format!("{}.{} {unit}", tenths / 10, tenths % 10)
+}
+
+/// Formats how a size changed, with its sign.
+pub(crate) fn change(before: u64, after: u64) -> String {
+    let difference = size(after.abs_diff(before));
+    match after.cmp(&before) {
+        Ordering::Less => format!("-{difference}"),
+        Ordering::Equal => "no change".into(),
+        Ordering::Greater => format!("+{difference}"),
+    }
 }
 
 /// Formats how long ago `modified` was. A date in the future counts as today.
@@ -67,6 +77,13 @@ mod tests {
         assert_eq!(size(999_999), "999.9 kB");
         assert_eq!(size(1_850_000_000), "1.8 GB");
         assert_eq!(size(12_000_000_000_000_000), "12000.0 TB");
+    }
+
+    #[test]
+    fn change_shows_the_direction() {
+        assert_eq!(change(1_000_000, 9_300_000_000), "+9.2 GB");
+        assert_eq!(change(2_500_000, 1_000_000), "-1.5 MB");
+        assert_eq!(change(5, 5), "no change");
     }
 
     #[test]
