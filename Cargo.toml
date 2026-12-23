@@ -1,0 +1,46 @@
+[package]
+name = "tortu"
+version = "0.1.0"
+edition = "2024"
+# Oldest Rust this crate supports; scripts/check.sh checks it. ratatui
+# 0.30 needs 1.88. Raise it only when you need a newer feature: the resolver
+# picks dependency versions that support it.
+rust-version = "1.88"
+description = "Shows what is filling your disk as a terminal aquarium and helps you clean it up safely"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yenilikci/tortu"
+readme = "README.md"
+# Up to 5 each; categories must be crates.io slugs: https://crates.io/category_slugs
+keywords = ["disk-usage", "tui", "terminal", "cleanup", "aquarium"]
+categories = ["command-line-utilities", "filesystem"]
+# Only these files go into the published crate.
+include = ["src/**", "tests/**", "build.rs", "LICENSE-*", "README.md", "CHANGELOG.md"]
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+thiserror = "2.0.21"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+# Noisy on small helpers; add #[must_use] where ignoring a result is a bug.
+must_use_candidate = "allow"
+
+# A smaller, faster binary for `cargo install`.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

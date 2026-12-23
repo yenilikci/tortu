@@ -1,0 +1,414 @@
+//! Measures how much disk space each entry of a folder takes.
+
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs::{self, DirEntry, Metadata, ReadDir},
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::SystemTime,
+};
+
+/// `st_blocks` counts 512-byte units, whatever the block size of the disk is.
+const BLOCK_BYTES: u64 = 512;
+
+/// A direct child of the scanned folder, with everything inside it added up.
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub(crate) name: OsString,
+    pub(crate) is_dir: bool,
+    /// Space taken on disk, which is less than the length for sparse files and
+    /// for files that are only in the cloud.
+    pub(crate) bytes: u64,
+    /// The newest change to a file inside. A folder's own date says only when
+    /// an entry was last added or removed, so it counts only without files.
+    pub(crate) modified: Option<SystemTime>,
+}
+
+/// Something the scan left out of the sizes.
+#[derive(Debug)]
+pub(crate) struct Skipped {
+    pub(crate) path: PathBuf,
+    pub(crate) reason: SkipReason,
+}
+
+/// Why the scan left something out.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SkipReason {
+    #[error("{0}")]
+    Unreadable(io::Error),
+    #[error("on another disk")]
+    OtherDisk,
+}
+
+/// What a running scan reports. The channel closes when the scan is done.
+#[derive(Debug)]
+pub(crate) enum Event {
+    Entry(Entry),
+    Skipped(Skipped),
+}
+
+/// Scans `root` on its own thread and reports each entry once it is measured.
+///
+/// # Errors
+///
+/// Returns an error if `root` is not a readable folder or the thread cannot
+/// start. Problems below `root` are reported as [`Event::Skipped`] instead.
+pub(crate) fn start(root: &Path) -> io::Result<Receiver<Event>> {
+    let device = fs::metadata(root)?.dev();
+    let items = fs::read_dir(root)?;
+    let root = root.to_path_buf();
+    let (events, receiver) = mpsc::channel();
+    let mut scanner = Scanner::new(device, events);
+    let scan = move || {
+        // An error means the receiver is gone, so nobody needs the rest.
+        let _ = scanner.run(&root, items);
+    };
+    thread::Builder::new().name("scan".into()).spawn(scan)?;
+    Ok(receiver)
+}
+
+/// The receiver was dropped, so the scan can stop.
+#[derive(Debug)]
+struct Stopped;
+
+struct Scanner {
+    device: u64,
+    /// Files with more than one hard link that are already in a size.
+    counted: HashSet<(u64, u64)>,
+    events: Sender<Event>,
+}
+
+impl Scanner {
+    fn new(device: u64, events: Sender<Event>) -> Self {
+        Self {
+            device,
+            counted: HashSet::new(),
+            events,
+        }
+    }
+
+    fn run(&mut self, root: &Path, items: ReadDir) -> Result<(), Stopped> {
+        for item in items {
+            if let Some((item, metadata)) = self.inspect(root, item)? {
+                let entry = self.measure(&item, &metadata)?;
+                self.send(Event::Entry(entry))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds up `item` and, for a folder, everything below it.
+    fn measure(&mut self, item: &DirEntry, metadata: &Metadata) -> Result<Entry, Stopped> {
+        let is_dir = metadata.is_dir();
+        let mut bytes = self.allocated(metadata);
+        let mut newest = None;
+        // A list instead of recursion: deep folders must not overflow the stack.
+        let mut folders = Vec::new();
+        if is_dir {
+            folders.push(item.path());
+        }
+        while let Some(folder) = folders.pop() {
+            let items = match fs::read_dir(&folder) {
+                Ok(items) => items,
+                Err(error) => {
+                    self.skip_unreadable(folder, error)?;
+                    continue;
+                }
+            };
+            for item in items {
+                let Some((item, metadata)) = self.inspect(&folder, item)? else {
+                    continue;
+                };
+                bytes += self.allocated(&metadata);
+                if metadata.is_dir() {
+                    folders.push(item.path());
+                } else {
+                    newest = newest.max(metadata.modified().ok());
+                }
+            }
+        }
+        Ok(Entry {
+            name: item.file_name(),
+            is_dir,
+            bytes,
+            modified: newest.or_else(|| metadata.modified().ok()),
+        })
+    }
+
+    /// Reads the metadata of `item`, or reports why it does not count.
+    /// Does not follow symbolic links.
+    fn inspect(
+        &self,
+        folder: &Path,
+        item: io::Result<DirEntry>,
+    ) -> Result<Option<(DirEntry, Metadata)>, Stopped> {
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                self.skip_unreadable(folder.to_path_buf(), error)?;
+                return Ok(None);
+            }
+        };
+        match item.metadata() {
+            Ok(metadata) if metadata.dev() == self.device => Ok(Some((item, metadata))),
+            Ok(_) => {
+                self.skip(item.path(), SkipReason::OtherDisk)?;
+                Ok(None)
+            }
+            Err(error) => {
+                self.skip_unreadable(item.path(), error)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Bytes `metadata` takes on disk. A file with several hard links takes its
+    /// space once, so only the first link counts.
+    fn allocated(&mut self, metadata: &Metadata) -> u64 {
+        let has_links = !metadata.is_dir() && metadata.nlink() > 1;
+        if has_links && !self.counted.insert((metadata.dev(), metadata.ino())) {
+            return 0;
+        }
+        metadata.blocks() * BLOCK_BYTES
+    }
+
+    fn skip_unreadable(&self, path: PathBuf, error: io::Error) -> Result<(), Stopped> {
+        // Deleted while the scan was running: nothing is left to count.
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        self.skip(path, SkipReason::Unreadable(error))
+    }
+
+    fn skip(&self, path: PathBuf, reason: SkipReason) -> Result<(), Stopped> {
+        self.send(Event::Skipped(Skipped { path, reason }))
+    }
+
+    fn send(&self, event: Event) -> Result<(), Stopped> {
+        self.events.send(event).map_err(|_| Stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{File, Permissions},
+        os::unix::fs::{PermissionsExt, symlink},
+        time::Duration,
+    };
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Writes data to the disk, so the file takes the space at once.
+    fn fill(path: &Path, bytes: u64) {
+        let data = vec![7; usize::try_from(bytes).unwrap()];
+        fs::write(path, data).unwrap();
+        File::open(path).unwrap().sync_all().unwrap();
+    }
+
+    fn scan(root: &Path) -> (Vec<Entry>, Vec<Skipped>) {
+        collect(start(root).unwrap())
+    }
+
+    fn collect(events: Receiver<Event>) -> (Vec<Entry>, Vec<Skipped>) {
+        let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+        for event in events {
+            match event {
+                Event::Entry(entry) => entries.push(entry),
+                Event::Skipped(item) => skipped.push(item),
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        (entries, skipped)
+    }
+
+    /// `bytes` is `expected` plus at most a little for folders and rounding.
+    fn assert_about(bytes: u64, expected: u64) {
+        let range = expected..expected + MIB / 4;
+        assert!(range.contains(&bytes), "{bytes} is not about {expected}");
+    }
+
+    #[test]
+    fn adds_up_everything_inside_a_folder() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("photos/2023/may")).unwrap();
+        fill(&root.path().join("photos/2023/may/a.raw"), 2 * MIB);
+        fill(&root.path().join("photos/b.raw"), MIB);
+        fill(&root.path().join("video.mov"), MIB);
+
+        let (entries, skipped) = scan(root.path());
+
+        assert!(skipped.is_empty());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "photos");
+        assert!(entries[0].is_dir);
+        assert_about(entries[0].bytes, 3 * MIB);
+        assert_eq!(entries[1].name, "video.mov");
+        assert!(!entries[1].is_dir);
+        assert_about(entries[1].bytes, MIB);
+    }
+
+    #[test]
+    fn counts_the_space_on_disk_not_the_length() {
+        let root = tempdir().unwrap();
+        let sparse = File::create(root.path().join("disk.img")).unwrap();
+        sparse.set_len(1024 * MIB).unwrap();
+
+        let (entries, _) = scan(root.path());
+
+        assert_about(entries[0].bytes, 0);
+    }
+
+    #[test]
+    fn counts_a_file_with_two_hard_links_once() {
+        let root = tempdir().unwrap();
+        fill(&root.path().join("a"), MIB);
+        fs::create_dir(root.path().join("folder")).unwrap();
+        fs::hard_link(root.path().join("a"), root.path().join("folder/b")).unwrap();
+
+        let (entries, _) = scan(root.path());
+
+        assert_eq!(entries.len(), 2);
+        assert_about(entries.iter().map(|entry| entry.bytes).sum(), MIB);
+    }
+
+    #[test]
+    fn does_not_follow_symbolic_links() {
+        let outside = tempdir().unwrap();
+        fill(&outside.path().join("big"), MIB);
+        let root = tempdir().unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        symlink(outside.path(), folder.join("outside")).unwrap();
+        symlink(root.path(), folder.join("loop")).unwrap();
+
+        let (entries, skipped) = scan(root.path());
+
+        assert!(skipped.is_empty());
+        assert_about(entries[0].bytes, 0);
+    }
+
+    #[test]
+    fn a_folder_is_as_old_as_the_newest_file_inside() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("folder/sub")).unwrap();
+        let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
+        for (name, seconds) in [("folder/old", 1_000_000), ("folder/sub/new", 2_000_000)] {
+            let file = File::create(root.path().join(name)).unwrap();
+            let date = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            file.set_modified(date).unwrap();
+        }
+
+        let (entries, _) = scan(root.path());
+
+        assert_eq!(entries[0].modified, Some(newest));
+    }
+
+    /// Scans a folder whose subfolder `locked` has the permissions `mode`, and
+    /// returns what was skipped, relative to `locked`.
+    fn skipped_with_mode(mode: u32) -> Vec<PathBuf> {
+        let root = tempdir().unwrap();
+        let locked = root.path().join("folder/locked");
+        fs::create_dir_all(&locked).unwrap();
+        File::create(locked.join("file")).unwrap();
+        fs::set_permissions(&locked, Permissions::from_mode(mode)).unwrap();
+
+        let (entries, skipped) = scan(root.path());
+        // Restored before the checks, so the temporary folder can be removed.
+        fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        skipped
+            .into_iter()
+            .map(|item| {
+                assert!(matches!(item.reason, SkipReason::Unreadable(_)));
+                item.path.strip_prefix(&locked).unwrap().to_path_buf()
+            })
+            .collect()
+    }
+
+    // These two need a normal user: root can read everything.
+    #[test]
+    fn reports_a_folder_it_cannot_list() {
+        assert_eq!(skipped_with_mode(0o000), [Path::new("")]);
+    }
+
+    #[test]
+    fn reports_a_file_it_cannot_inspect() {
+        assert_eq!(skipped_with_mode(0o400), [Path::new("file")]);
+    }
+
+    #[test]
+    fn reports_an_error_in_the_middle_of_a_listing() {
+        let (events, receiver) = mpsc::channel();
+        let scanner = Scanner::new(0, events);
+        let error = io::ErrorKind::PermissionDenied.into();
+
+        let item = scanner.inspect(Path::new("folder"), Err(error)).unwrap();
+        drop(scanner);
+
+        assert!(item.is_none());
+        let (_, skipped) = collect(receiver);
+        assert_eq!(skipped[0].path, Path::new("folder"));
+    }
+
+    #[test]
+    fn does_not_report_what_was_deleted_during_the_scan() {
+        let (events, receiver) = mpsc::channel();
+        let scanner = Scanner::new(0, events);
+
+        let gone = io::ErrorKind::NotFound.into();
+        scanner.skip_unreadable("gone".into(), gone).unwrap();
+        drop(scanner);
+
+        let (_, skipped) = collect(receiver);
+        assert!(skipped.is_empty());
+    }
+
+    /// Runs over a folder with one file, as if the folder were on `device`.
+    fn run_on(device: impl Fn(u64) -> u64, events: Sender<Event>) -> Result<(), Stopped> {
+        let root = tempdir().unwrap();
+        File::create(root.path().join("file")).unwrap();
+        let actual = fs::metadata(root.path()).unwrap().dev();
+        let items = fs::read_dir(root.path()).unwrap();
+        Scanner::new(device(actual), events).run(root.path(), items)
+    }
+
+    #[test]
+    fn stays_on_the_disk_of_the_root() {
+        let (events, receiver) = mpsc::channel();
+
+        run_on(|actual| actual + 1, events).unwrap();
+
+        let (entries, skipped) = collect(receiver);
+        assert!(entries.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].reason.to_string(), "on another disk");
+    }
+
+    #[test]
+    fn stops_when_nobody_listens() {
+        let (events, receiver) = mpsc::channel();
+        drop(receiver);
+
+        assert!(run_on(|actual| actual, events).is_err());
+    }
+
+    #[test]
+    fn refuses_a_root_that_is_not_a_folder() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("file");
+        File::create(&file).unwrap();
+
+        assert!(start(&file).is_err());
+        assert!(start(&root.path().join("missing")).is_err());
+    }
+}

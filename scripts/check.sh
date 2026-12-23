@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Every check a change must pass. There is no CI, so run this before each
+# commit. Run `cargo fmt --all` first to fix formatting.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+install="cargo install --locked cargo-deny@0.22.2 typos-cli@1.53.0 cargo-llvm-cov@0.9.4"
+# Cargo finds its own tools even when ~/.cargo/bin is not on the PATH.
+for tool in "cargo deny" "cargo llvm-cov" typos; do
+  $tool --version > /dev/null 2>&1 || { echo "Missing $tool. Install the tools with: $install"; exit 1; }
+done
+command -v npx > /dev/null || { echo "Missing npx, which runs jscpd. Install Node.js."; exit 1; }
+msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+if ! rustup toolchain list | grep -q "^$msrv"; then
+  echo "Missing Rust $msrv. Install it with: rustup toolchain install $msrv --profile minimal"
+  exit 1
+fi
+
+# Fail on warnings in this crate, not in dependencies.
+export CARGO_BUILD_WARNINGS=deny
+
+cargo fmt --all --check
+cargo clippy --all-targets --all-features --locked
+# Runs the tests, and lists the lines no test reaches.
+cargo llvm-cov --all-features --locked --show-missing-lines --fail-under-lines 100
+cargo doc --no-deps --all-features --locked
+cargo package --locked --allow-dirty --quiet
+npx --yes jscpd@5.4.4 --min-lines 5 --min-tokens 50 --threshold 0 src tests
+cargo deny check
+typos
+cargo "+$msrv" check --locked --all-targets --all-features
+echo "All checks passed."

@@ -1,0 +1,47 @@
+# Cargo.lock is committed on purpose: the checks run with --locked.
+/target
+
+# Private notes, real scan output and unreviewed recordings. Never published.
+/local/
+
+# Secrets: never commit these.
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+id_rsa*
+id_ecdsa*
+id_ed25519*
+credentials*.json
+.cargo/credentials*
+.netrc
+*.token
+
+# Personal settings of AI tools. AGENTS.md and CLAUDE.md are shared.
+.claude/
+CLAUDE.local.md
+.mcp.json
+
+# Profiling, coverage and mutation testing output
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+/mutants.out*/
+lcov.info
+/coverage/
+/report/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+*.log
