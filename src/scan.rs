@@ -37,6 +37,27 @@ pub(crate) struct Entry {
     pub(crate) large: Vec<Large>,
 }
 
+#[cfg(test)]
+impl Entry {
+    /// The date for tests.
+    pub(crate) fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20_000 * 86_400)
+    }
+
+    /// An entry that changed some days before [`Entry::now`]. A slash at the
+    /// end of the name makes it a folder.
+    pub(crate) fn example(name: &str, bytes: u64, days: u64) -> Self {
+        let age = std::time::Duration::from_secs(days * 86_400);
+        Self {
+            name: name.trim_end_matches('/').into(),
+            is_dir: name.ends_with('/'),
+            bytes,
+            modified: Some(Self::now() - age),
+            large: Vec::new(),
+        }
+    }
+}
+
 /// A file or folder that takes at least [`LARGE_BYTES`].
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Large {

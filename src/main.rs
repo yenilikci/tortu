@@ -12,19 +12,30 @@ use std::{
 use clap::{Parser, Subcommand};
 use history::{History, Record};
 
+mod animal;
+mod app;
+mod canvas;
 mod format;
 mod history;
+mod noise;
 mod scan;
+mod scene;
+mod tank;
+mod theme;
+mod ui;
 
 #[cfg(not(unix))]
 compile_error!("tortu supports macOS and Linux only");
 
 /// Shows what is filling your disk as a terminal aquarium and helps you clean it up safely
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// The folder to show as an aquarium.
+    #[arg(default_value = ".")]
+    folder: PathBuf,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -47,6 +58,8 @@ enum Command {
 enum Error {
     #[error("cannot scan {}: {source}", format::printable(path.as_os_str()))]
     Scan { path: PathBuf, source: io::Error },
+    #[error("cannot show {}: {source}", format::printable(path.as_os_str()))]
+    Show { path: PathBuf, source: io::Error },
     #[error("cannot find your home folder")]
     NoHome,
     #[error("cannot use the records in {}: {source}", format::printable(path.as_os_str()))]
@@ -57,9 +70,14 @@ enum Error {
 
 fn main() -> ExitCode {
     let (out, notes) = (&mut io::stdout().lock(), &mut io::stderr().lock());
-    let result = match Cli::parse().command {
-        Command::Scan { folder } => list(&folder, out, notes),
-        Command::Record => record(out, notes),
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Command::Scan { folder }) => list(&folder, out, notes),
+        Some(Command::Record) => record(out, notes),
+        None => app::run(&cli.folder).map_err(|source| Error::Show {
+            path: cli.folder,
+            source,
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -96,14 +114,8 @@ fn list(folder: &Path, out: &mut impl Write, notes: &mut impl Write) -> Result<(
 
     let now = SystemTime::now();
     for entry in &entries {
-        writeln!(
-            out,
-            "{:>8}  {:<9}  {}{}",
-            format::size(entry.bytes),
-            format::age(entry.modified, now),
-            format::printable(&entry.name),
-            if entry.is_dir { "/" } else { "" },
-        )?;
+        let (size, age) = (format::size(entry.bytes), format::age(entry.modified, now));
+        writeln!(out, "{size:>8}  {age:<9}  {}", format::name(entry))?;
     }
     let total = entries.iter().map(|entry| entry.bytes).sum();
     writeln!(out, "{:>8}  {:<9}  total", format::size(total), "")?;

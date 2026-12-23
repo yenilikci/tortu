@@ -4,7 +4,7 @@
 
 Shows what is filling your disk as a terminal aquarium and helps you clean it up safely
 
-> **Early development.** Only `tortu scan` and `tortu record` work so far. The aquarium, the growth report and the clean-up are not built yet.
+> **Early development.** The aquarium, `tortu scan` and `tortu record` work. The growth report and the clean-up are not built yet.
 
 ## Install
 
@@ -16,6 +16,29 @@ cargo install --locked --path tortu
 ```
 
 ## Usage
+
+```sh
+tortu ~/Downloads
+```
+
+![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files](docs/aquarium.png)
+
+The aquarium is a chart of the folder:
+
+- **Depth is age.** What changed today swims at the surface, and what nobody changed for a year is at the bottom.
+- **Length is size.** The 40 largest entries are animals, and up to 150 more are plankton.
+- **The animal is the kind.** Turtles are folders. Pictures are angelfish, films and music are tangs, archives are pufferfish, code is a tetra, documents are clownfish, and other files are goldfish. From 1 GB, a file is a shark, and from 10 GB a whale. After a year without a change, only bones are left.
+
+| Key | What it does |
+| --- | --- |
+| `Tab`, `Shift+Tab` or the up and down arrows | Select the next or the previous entry and show its details |
+| `Enter` | Open the selected folder |
+| `Backspace` | Go to the folder above |
+| `Esc` | Select nothing |
+| `L` | Switch between the aquarium and a list without motion |
+| `Q` | Quit |
+
+The aquarium looks best in a terminal with 24-bit colors. It also works with 256 colors, and without colors if `NO_COLOR` is set. In a window smaller than 50 by 17 characters, you see the list.
 
 ```sh
 tortu scan ~/Downloads
@@ -44,7 +67,7 @@ This saves the size of every file and folder of 10 MB or more in your home folde
 ## Privacy and safety
 
 - tortu makes no network connections.
-- `tortu scan` only reads. It does not change, move or delete anything.
+- The aquarium and `tortu scan` only read. They do not change, move or delete anything.
 - `tortu record` writes only its own records. They hold names and sizes of your files, stay on your computer, and only your user account can read them.
 - The records are in `~/Library/Application Support/tortu/history` on macOS and `~/.local/share/tortu/history` on Linux (or below `$XDG_DATA_HOME`). Delete that folder to remove them.
 

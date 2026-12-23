@@ -1,0 +1,533 @@
+//! The aquarium: where the animals are, how they swim, and the whole picture.
+//!
+//! The picture is a chart. Depth is age, so what nobody changed for long is at
+//! the bottom. The kind of an animal tells the kind of the file, and its
+//! length the size. Turtles are folders, which carry what is inside.
+
+use std::{f32::consts::TAU, time::SystemTime};
+
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+};
+
+use crate::{
+    animal::{self, Pose, Species},
+    canvas::{Canvas, mix, whole},
+    format,
+    noise::{hash, share, wander},
+    scan::Entry,
+    scene::{self, SURFACE},
+    theme::Colors,
+};
+
+/// How many of the largest entries are animals. The rest is plankton.
+pub(crate) const ANIMALS: usize = 40;
+/// The longest name next to an animal.
+const NAME_WIDTH: usize = 26;
+/// The most plankton to draw, so it does not hide the animals.
+const PLANKTON: usize = 150;
+/// Seconds between two steps.
+const STEP: f32 = 0.06;
+
+/// The names of the depths, from the surface to the floor.
+const DEPTHS: [&str; 4] = [" today ", " < 30 days ", " < 1 year ", " > 1 year "];
+
+/// An entry, and where it swims.
+#[derive(Debug)]
+pub(crate) struct Swimmer {
+    pub(crate) entry: Entry,
+    seed: u64,
+    /// 0 at the left wall and 1 at the right one.
+    x: f32,
+    /// 0 at the top of its depth and 1 at the bottom.
+    y: f32,
+    /// Where it wants to go: 1 is right and -1 is left.
+    direction: f32,
+    /// Where it looks. It follows `direction`, because a turn takes time.
+    facing: f32,
+    phase: f32,
+}
+
+impl Swimmer {
+    fn new(entry: Entry) -> Self {
+        // The name decides the start, so a file is always in a similar place.
+        let seed = hash(&entry.name);
+        let part = |name| share(hash(&(seed, name)));
+        let direction = if part("direction") < 0.5 { -1.0 } else { 1.0 };
+        Self {
+            entry,
+            seed,
+            x: part("x"),
+            y: part("y"),
+            direction,
+            facing: direction,
+            phase: part("phase") * TAU,
+        }
+    }
+
+    fn species(&self, now: SystemTime) -> Species {
+        species(&self.entry, now)
+    }
+
+    /// The height in the whole water, from 0 to 1.
+    fn height(&self, now: SystemTime) -> f32 {
+        (f32::from(depth(&self.entry, now)) + self.y) / 4.0
+    }
+
+    /// Swims for one step. `danger` is the side where a shark is.
+    fn swim(&mut self, time: f32, now: SystemTime, danger: Option<f32>) {
+        // Small fish of the same kind decide together, so they form a school.
+        let mind = match self.species(now) {
+            Species::Tetra => hash("school"),
+            _ => self.seed,
+        };
+        let will = wander(mind, time * 0.21);
+        if self.x <= 0.0 {
+            self.direction = 1.0;
+        } else if self.x >= 1.0 {
+            self.direction = -1.0;
+        } else if let Some(side) = danger {
+            self.direction = -side;
+        } else if will.abs() > 0.55 && (0.15..0.85).contains(&self.x) {
+            self.direction = will.signum();
+        }
+        // New entries are lively, and old ones barely move.
+        let lively = [1.0, 0.75, 0.5, 0.18][usize::from(depth(&self.entry, now))];
+        let hurry = if danger.is_some() { 2.4 } else { 1.0 };
+        let pace = (0.7 + 0.55 * wander(mind ^ 1, time * 0.4)) * lively * hurry;
+        self.facing += (self.direction - self.facing) * 0.13;
+        self.x = (self.x + self.facing * pace * 0.045 * STEP).clamp(0.0, 1.0);
+
+        let home = share(hash(&(self.seed, "y")));
+        let goal = (home + 0.3 * wander(self.seed ^ 2, time * 0.12)).clamp(0.0, 1.0);
+        self.y += (goal - self.y) * 0.02;
+        self.phase = (self.phase + (1.6 + pace * 5.0) * STEP) % TAU;
+    }
+
+    /// Stays in place and only moves its fins.
+    fn rest(&mut self) {
+        self.facing += (self.direction - self.facing) * 0.13;
+        self.phase = (self.phase + 2.2 * STEP) % TAU;
+    }
+
+    /// Swims around a larger animal that is this far away, in shares of the
+    /// room that both need.
+    fn avoid(&mut self, (across, down): (f32, f32), strength: f32) {
+        self.x = (self.x + across.signum() * strength * 0.0012).clamp(0.0, 1.0);
+        self.y = (self.y + down.signum() * strength * 0.03).clamp(0.0, 1.0);
+    }
+}
+
+/// Everything that swims in a folder.
+#[derive(Debug, Default)]
+pub(crate) struct Tank {
+    /// Sorted, largest first.
+    swimmers: Vec<Swimmer>,
+    time: f32,
+}
+
+impl Tank {
+    pub(crate) fn add(&mut self, entry: Entry) {
+        let bytes = entry.bytes;
+        let place = self.swimmers.partition_point(|it| it.entry.bytes >= bytes);
+        self.swimmers.insert(place, Swimmer::new(entry));
+    }
+
+    /// The entries, largest first.
+    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
+        self.swimmers.iter().map(|swimmer| &swimmer.entry)
+    }
+
+    /// Finds the place and the size of every animal in a window.
+    fn poses(&self, area: Rect, selected: Option<usize>, now: SystemTime) -> Vec<Pose> {
+        let (columns, floor) = (f32::from(area.width), scene::floor(area.height.into()));
+        let water = floor - SURFACE;
+        let animals = || {
+            self.swimmers.iter().take(ANIMALS).map(|it| {
+                let high = it.species(now).half_height();
+                (it, animal::length(&it.entry), high)
+            })
+        };
+        // The more animals there are, the smaller all of them become.
+        let full: f32 = animals()
+            .map(|(_, length, high)| length * length * high)
+            .sum();
+        let size = (0.3 * columns * water / full.max(1.0))
+            .sqrt()
+            .clamp(0.4, 1.5);
+        let mut poses = Vec::new();
+        for (index, (it, length, high)) in animals().enumerate() {
+            // A pufferfish shows that there is more inside.
+            let is_puffed = Some(index) == selected && it.species(now) == Species::Pufferfish;
+            let size = if is_puffed { size * 1.25 } else { size };
+            let length = (length * size).max(3.0).min(columns * 0.4);
+            let high = length * high / 2.0;
+            let y = SURFACE + it.height(now) * water;
+            poses.push(Pose {
+                x: 1.0 + length / 2.0 + it.x * (columns - 2.0 - length),
+                y: y.min(floor + 0.5 - high).max(SURFACE + 0.4 + high),
+                length,
+                facing: it.facing,
+                phase: it.phase,
+            });
+        }
+        poses
+    }
+
+    /// Moves every animal but the selected one, which waits to be read.
+    pub(crate) fn swim(&mut self, area: Rect, selected: Option<usize>, now: SystemTime) {
+        self.time += STEP;
+        let poses = self.poses(area, selected, now);
+        let species: Vec<_> = self.swimmers.iter().map(|it| it.species(now)).collect();
+        for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
+            if Some(index) == selected {
+                swimmer.rest();
+                continue;
+            }
+            let mut danger = None;
+            // The larger animals come first, and the smaller ones make room.
+            // Plankton has no pose, so it goes where it wants.
+            for (other, kind) in poses.iter().zip(&species).take(index) {
+                let Some(pose) = poses.get(index) else { break };
+                let (across, down) = (pose.x - other.x, pose.y - other.y);
+                let wide = f32::midpoint(pose.length, other.length);
+                let high =
+                    pose.length * species[index].half_height() + other.length * kind.half_height();
+                let near = 1.0 - across.abs() / wide;
+                if near > 0.0 && down.abs() < high / 2.0 + 0.5 {
+                    swimmer.avoid((across, down), near + 0.3);
+                }
+                let is_food = swimmer.entry.bytes < animal::GIGABYTE && !swimmer.entry.is_dir;
+                if *kind == Species::Shark
+                    && is_food
+                    && across.abs() < wide + 4.0
+                    && down.abs() < high / 2.0 + 2.0
+                {
+                    danger = Some(-across.signum());
+                }
+            }
+            swimmer.swim(self.time, now, danger);
+        }
+    }
+
+    /// Draws the water with everything in it.
+    pub(crate) fn draw(
+        &self,
+        area: Rect,
+        buffer: &mut Buffer,
+        selected: Option<usize>,
+        colors: Colors,
+        now: SystemTime,
+    ) {
+        let poses = self.poses(area, selected, now);
+        let mut canvas = scene::paint(area.width, area.height, self.time, colors);
+        let depth = (scene::floor(canvas.rows()) - SURFACE) / 4.0;
+        let starts = [0.0, 1.0, 2.0, 3.0].map(|index| SURFACE + 0.5 + index * depth);
+        for column in (0..area.width).step_by(3) {
+            for (start, index) in starts.iter().zip([0.0, 1.0, 2.0, 3.0]).skip(1) {
+                let color = mix(scene::water(index / 4.0), [220.0, 240.0, 250.0], 0.45);
+                canvas.symbol(column.into(), *start, '·', color);
+            }
+        }
+        self.draw_plankton(&mut canvas, now);
+
+        // The largest are drawn last, and the selected one after them, so they
+        // are never hidden.
+        let animals = self.swimmers.iter().enumerate().take(ANIMALS).rev();
+        let (front, back): (Vec<_>, Vec<_>) =
+            animals.partition(|(index, _)| Some(*index) == selected);
+        let mut labels = Vec::new();
+        for (index, swimmer) in back.into_iter().chain(front) {
+            let is_selected = Some(index) == selected;
+            let pose = &poses[index];
+            let water = scene::water(swimmer.height(now));
+            // Water between the animal and the viewer.
+            let blur = match (selected, is_selected) {
+                (_, true) => 0.0,
+                (Some(_), false) => 0.6,
+                (None, false) => 0.02 + 0.08 * swimmer.height(now),
+            };
+            let species = swimmer.species(now);
+            animal::draw(&mut canvas, species, pose, |color| mix(color, water, blur));
+            // A larger window has room for more names.
+            let names = usize::from(area.width) * usize::from(area.height) / 700;
+            if index < names.clamp(3, 10) || is_selected {
+                let high = pose.length * species.half_height() / 2.0;
+                let rows = [pose.y + high + 0.8, pose.y - high - 1.2];
+                labels.push((
+                    is_selected,
+                    (pose.x, pose.length / 2.0),
+                    rows,
+                    &swimmer.entry,
+                ));
+            }
+        }
+        canvas.show(area, buffer, colors);
+
+        for (name, start) in DEPTHS.iter().zip(starts) {
+            buffer.set_string(area.x, area.y + whole(start), name, colors.quiet());
+        }
+        let mut taken: Vec<Rect> = Vec::new();
+        for (is_selected, (x, half), rows, entry) in labels.into_iter().rev() {
+            let name = match selected {
+                _ if is_selected => colors.selected(),
+                Some(_) => colors.quiet(),
+                None => colors.strong(),
+            };
+            let label = label(entry, name, colors);
+            let width = u16::try_from(label.width())
+                .unwrap_or(area.width)
+                .min(area.width);
+            let column = whole(x - f32::from(width) / 2.0).min(area.width - width);
+            // Under the animal, or above it if another name is there.
+            let place = rows
+                .map(|row| whole(row).min(area.height - 1))
+                .map(|row| Rect::new(area.x + column, area.y + row, width, 1))
+                .into_iter()
+                .find(|place| !taken.iter().any(|other| other.intersects(*place)));
+            if let Some(place) = place {
+                buffer.set_line(place.x, place.y, &label, width);
+                taken.push(place);
+            }
+            if is_selected {
+                // No other name may cover the selected animal.
+                let [bottom, top] = rows;
+                let (left, top) = (whole(x - half), whole(top + 1.2));
+                let size = (whole(half * 2.0), whole(bottom).saturating_sub(top));
+                taken.push(Rect::new(area.x + left, area.y + top, size.0, size.1));
+            }
+        }
+    }
+
+    fn draw_plankton(&self, canvas: &mut Canvas, now: SystemTime) {
+        let (columns, floor) = (canvas.columns(), scene::floor(canvas.rows()));
+        for swimmer in self.swimmers.iter().skip(ANIMALS).take(PLANKTON) {
+            let glow = 0.5 + 0.5 * swimmer.phase.sin();
+            let depth = swimmer.height(now);
+            let color = mix(
+                scene::water(depth),
+                [190.0, 255.0, 214.0],
+                0.35 + 0.5 * glow,
+            );
+            let symbol = if glow > 0.6 { '*' } else { '·' };
+            let y = SURFACE + 0.6 + depth * (floor - SURFACE - 1.0);
+            canvas.symbol(swimmer.x * columns, y, symbol, color);
+        }
+    }
+}
+
+/// The name and the size of an animal, to show next to it.
+fn label(entry: &Entry, name: Style, colors: Colors) -> Line<'static> {
+    let text = format::shorten(&format::name(entry), NAME_WIDTH);
+    Line::from(vec![
+        Span::styled(format!(" {text} "), name),
+        Span::styled(format!(" {} ", format::size(entry.bytes)), colors.number()),
+    ])
+}
+
+/// Whether the aquarium fits.
+pub(crate) fn fits(area: Rect) -> bool {
+    area.width >= 50 && area.height >= 14
+}
+
+pub(crate) fn species(entry: &Entry, now: SystemTime) -> Species {
+    Species::of(entry, depth(entry, now) == 3)
+}
+
+/// The depth of an entry, as an index into [`DEPTHS`]. Without a date it stays
+/// at the surface, because the bottom means that it is old.
+fn depth(entry: &Entry, now: SystemTime) -> u8 {
+    match format::days_since(entry.modified, now) {
+        None | Some(0) => 0,
+        Some(1..30) => 1,
+        Some(30..365) => 2,
+        Some(_) => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Rect = Rect::new(0, 1, 120, 40);
+    const GB: u64 = 1_000_000_000;
+
+    fn tank(entries: &[(&str, u64, u64)]) -> Tank {
+        let mut tank = Tank::default();
+        for (name, bytes, days) in entries {
+            tank.add(Entry::example(name, *bytes, *days));
+        }
+        tank
+    }
+
+    /// The rows of a picture as text.
+    fn picture(tank: &Tank, area: Rect, selected: Option<usize>, colors: Colors) -> Vec<String> {
+        let mut buffer = Buffer::empty(area);
+        tank.draw(area, &mut buffer, selected, colors, Entry::now());
+        let rows = buffer.content.chunks(area.width.into());
+        rows.map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
+            .collect()
+    }
+
+    fn row_of(picture: &[String], text: &str) -> Option<usize> {
+        picture.iter().position(|row| row.contains(text))
+    }
+
+    #[test]
+    fn sorts_the_largest_first() {
+        let tank = tank(&[("b", 2, 0), ("c", 3, 0), ("a", 1, 0)]);
+
+        let names: Vec<_> = tank.entries().map(|entry| entry.name.clone()).collect();
+        assert_eq!(names, ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn older_entries_are_deeper() {
+        let mut tank = tank(&[
+            ("a", 4000, 0),
+            ("b", 3000, 5),
+            ("c", 2000, 90),
+            ("d", 1000, 900),
+        ]);
+        tank.swimmers[0].entry.modified = None;
+
+        let poses = tank.poses(AREA, None, Entry::now());
+        assert!(poses.windows(2).all(|pair| pair[0].y < pair[1].y));
+    }
+
+    #[test]
+    fn animals_stay_in_the_water() {
+        let mut tank = tank(&[
+            ("whale", 40 * GB, 0),
+            ("shark", 2 * GB, 0),
+            ("folder/", 3 * GB, 0),
+            ("fish", 90_000, 0),
+            ("code.rs", 9_000, 0),
+            ("bones", GB, 900),
+        ]);
+        for area in [AREA, Rect::new(0, 0, 50, 14), Rect::new(0, 0, 3, 1)] {
+            let mut turns = 0;
+            for _ in 0..4000 {
+                let before = tank.swimmers[3].direction;
+                tank.swim(area, None, Entry::now());
+                turns += u16::from(before * tank.swimmers[3].direction < 0.0);
+                for swimmer in &tank.swimmers {
+                    assert!((0.0..=1.0).contains(&swimmer.x));
+                    assert!((0.0..=1.0).contains(&swimmer.y));
+                }
+            }
+            assert!(turns > 1, "it never turned around");
+        }
+    }
+
+    #[test]
+    fn an_animal_turns_at_the_wall() {
+        let mut tank = tank(&[("fish", 90_000, 0)]);
+        for (wall, direction) in [(0.0, 1.0), (1.0, -1.0)] {
+            tank.swimmers[0].x = wall;
+            tank.swim(AREA, None, Entry::now());
+            assert!((tank.swimmers[0].direction - direction).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn the_selected_animal_waits() {
+        let mut tank = tank(&[("archive.zip", 90_000_000, 0), ("fish", 90_000, 0)]);
+        let place = |tank: &Tank, index: usize| (tank.swimmers[index].x, tank.swimmers[index].y);
+        let (first, second) = (place(&tank, 0), place(&tank, 1));
+
+        for _ in 0..20 {
+            tank.swim(AREA, Some(0), Entry::now());
+        }
+
+        assert_eq!(place(&tank, 0), first);
+        assert_ne!(place(&tank, 1), second);
+        let length = |selected| tank.poses(AREA, selected, Entry::now())[0].length;
+        assert!(length(Some(0)) > length(None), "a pufferfish puffs up");
+    }
+
+    #[test]
+    fn a_small_fish_flees_from_a_shark() {
+        let mut tank = tank(&[("shark", 2 * GB, 0), ("fish", 90_000, 0)]);
+        for swimmer in &mut tank.swimmers {
+            (swimmer.x, swimmer.y) = (0.5, 0.5);
+        }
+        tank.swimmers[1].x = 0.55;
+        tank.swimmers[1].direction = -1.0;
+
+        tank.swim(AREA, None, Entry::now());
+
+        assert!(tank.swimmers[1].direction > 0.0);
+    }
+
+    #[test]
+    fn a_smaller_animal_makes_room() {
+        let mut tank = tank(&[("one/", 800_000_000, 0), ("two/", 700_000_000, 0)]);
+        for swimmer in &mut tank.swimmers {
+            (swimmer.x, swimmer.y) = (0.5, 0.5);
+        }
+        let distance = |tank: &Tank| {
+            let poses = tank.poses(AREA, None, Entry::now());
+            (poses[0].x - poses[1].x).hypot(poses[0].y - poses[1].y)
+        };
+        let before = distance(&tank);
+        for _ in 0..100 {
+            tank.swim(AREA, None, Entry::now());
+        }
+
+        assert!(distance(&tank) > before + 2.0);
+    }
+
+    #[test]
+    fn names_the_largest_animals() {
+        let tank = tank(&[("film.mov", 9 * GB, 0), ("old.zip", 700_000_000, 800)]);
+
+        for colors in [Colors::All, Colors::Few, Colors::None] {
+            let picture = picture(&tank, AREA, None, colors);
+            let new = row_of(&picture, " film.mov  9.0 GB ").unwrap();
+            let old = row_of(&picture, " old.zip  700.0 MB ").unwrap();
+            assert!(row_of(&picture, " > 1 year ").unwrap() <= old);
+            assert!(new < old);
+        }
+    }
+
+    #[test]
+    fn names_a_small_animal_only_while_it_is_selected() {
+        let mut tank = tank(&[]);
+        for index in 0..60 {
+            tank.add(Entry::example(
+                &format!("file-{index}"),
+                5000 - index,
+                index * 9,
+            ));
+        }
+
+        assert_eq!(
+            row_of(&picture(&tank, AREA, None, Colors::All), "file-30"),
+            None
+        );
+        let picture = picture(&tank, AREA, Some(30), Colors::All);
+        assert!(row_of(&picture, "file-30").is_some());
+    }
+
+    #[test]
+    fn draws_in_small_and_large_windows() {
+        let tank = tank(&[
+            ("whale", 900 * GB, 0),
+            ("bones", 900 * GB, 900),
+            ("x/", 9, 9),
+        ]);
+        for (width, height) in [(50, 14), (400, 14), (50, 100), (300, 90)] {
+            let area = Rect::new(0, 0, width, height);
+            assert!(fits(area));
+            for selected in [None, Some(0), Some(1)] {
+                let rows = picture(&tank, area, selected, Colors::All);
+                assert_eq!(rows.len(), usize::from(height));
+            }
+        }
+        assert!(!fits(Rect::new(0, 0, 49, 14)) && !fits(Rect::new(0, 0, 50, 13)));
+    }
+}

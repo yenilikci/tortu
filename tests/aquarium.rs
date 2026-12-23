@@ -1,0 +1,82 @@
+//! Runs the aquarium in a real terminal, and without one.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use tempfile::tempdir;
+
+/// Opens the aquarium in a new terminal, which the program `script` makes.
+fn in_a_terminal(folder: &Path, size: &str) -> Command {
+    let tortu = env!("CARGO_BIN_EXE_tortu");
+    let line = format!("stty {size}; exec '{tortu}' '{}'", folder.display());
+    let mut command = Command::new("script");
+    if cfg!(target_os = "macos") {
+        command.args(["-q", "/dev/null", "sh", "-c", &line]);
+    } else {
+        command.args(["-qec", &line, "/dev/null"]);
+    }
+    command.env("TERM", "xterm-256color");
+    command
+}
+
+#[test]
+fn swims_until_the_user_quits_and_leaves_the_terminal_clean() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("fish.txt"), vec![7; 50_000]).unwrap();
+    let mut child = in_a_terminal(root.path(), "cols 100 rows 30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = child.stdin.take().unwrap();
+    let mut screen = child.stdout.take().unwrap();
+
+    // The name appears when the scan is done. Then the animals swim a little.
+    let mut shown = Vec::new();
+    let mut part = [0; 4096];
+    let mut has_quit = false;
+    loop {
+        let count = screen.read(&mut part).unwrap_or(0);
+        if count == 0 {
+            break;
+        }
+        shown.extend_from_slice(&part[..count]);
+        let text = String::from_utf8_lossy(&shown);
+        if !has_quit && text.contains("fish.txt") && shown.len() > 200_000 {
+            keys.write_all(b"\tq").unwrap();
+            has_quit = true;
+        }
+    }
+
+    assert!(child.wait().unwrap().success());
+    let text = String::from_utf8_lossy(&shown);
+    let (enter, leave) = (text.find("\u{1b}[?1049h"), text.rfind("\u{1b}[?1049l"));
+    assert!(
+        enter.is_some() && enter < leave,
+        "the screen did not come back"
+    );
+}
+
+#[test]
+fn fails_with_a_message_without_a_terminal_or_a_folder() {
+    let root = tempdir().unwrap();
+    for (folder, expected) in [
+        (root.path().to_path_buf(), "the aquarium needs a terminal"),
+        (root.path().join("missing"), "No such file"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tortu"))
+            .arg(folder)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(error.starts_with("error: cannot show "), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
+}
