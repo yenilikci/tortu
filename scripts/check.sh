@@ -24,7 +24,9 @@ cargo clippy --all-targets --all-features --locked
 # Runs the tests, and lists the lines no test reaches.
 cargo llvm-cov --all-features --locked --show-missing-lines --fail-under-lines 100
 cargo doc --no-deps --all-features --locked
-cargo package --locked --allow-dirty --quiet
+# In its own folder: in target/, this build makes the next `cargo build` follow
+# the packaged copy of the sources and miss later changes.
+cargo package --locked --allow-dirty --quiet --target-dir target/package-check
 npx --yes jscpd@5.4.4 --min-lines 5 --min-tokens 50 --threshold 0 src tests
 cargo deny check
 typos
