@@ -2,6 +2,13 @@
 
 [graph]
 all-features = true
+# Only the systems tortu supports, so crates for Windows do not count.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+]
 
 [advisories]
 # Unmaintained and yanked crates fail the check like vulnerabilities do.
