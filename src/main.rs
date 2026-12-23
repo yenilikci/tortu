@@ -74,13 +74,13 @@ fn main() -> ExitCode {
 
 /// Scans `folder` to the end.
 fn measure(folder: &Path) -> Result<(Vec<scan::Entry>, Vec<scan::Skipped>), Error> {
-    let events = scan::start(folder).map_err(|source| Error::Scan {
+    let scan = scan::start(folder).map_err(|source| Error::Scan {
         path: folder.to_path_buf(),
         source,
     })?;
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
-    for event in events {
+    for event in &scan.events {
         match event {
             scan::Event::Entry(entry) => entries.push(entry),
             scan::Event::Skipped(item) => skipped.push(item),

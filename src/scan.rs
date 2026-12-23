@@ -7,7 +7,11 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::SystemTime,
 };
@@ -63,27 +67,44 @@ pub(crate) enum Event {
     Skipped(Skipped),
 }
 
+/// A running scan. Dropping it stops the thread at the next folder.
+#[derive(Debug)]
+pub(crate) struct Scan {
+    pub(crate) events: Receiver<Event>,
+    is_stopped: Arc<AtomicBool>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Scans `root` on its own thread and reports each entry once it is measured.
 ///
 /// # Errors
 ///
 /// Returns an error if `root` is not a readable folder or the thread cannot
 /// start. Problems below `root` are reported as [`Event::Skipped`] instead.
-pub(crate) fn start(root: &Path) -> io::Result<Receiver<Event>> {
+pub(crate) fn start(root: &Path) -> io::Result<Scan> {
     let device = fs::metadata(root)?.dev();
     let items = fs::read_dir(root)?;
     let root = root.to_path_buf();
     let (events, receiver) = mpsc::channel();
     let mut scanner = Scanner::new(device, events);
+    let is_stopped = Arc::clone(&scanner.is_stopped);
     let scan = move || {
-        // An error means the receiver is gone, so nobody needs the rest.
+        // An error means nobody needs the rest.
         let _ = scanner.run(&root, items);
     };
     thread::Builder::new().name("scan".into()).spawn(scan)?;
-    Ok(receiver)
+    Ok(Scan {
+        events: receiver,
+        is_stopped,
+    })
 }
 
-/// The receiver was dropped, so the scan can stop.
+/// The [`Scan`] was dropped, so nobody needs the rest.
 #[derive(Debug)]
 struct Stopped;
 
@@ -92,6 +113,7 @@ struct Scanner {
     /// Files with more than one hard link that are already in a size.
     counted: HashSet<(u64, u64)>,
     events: Sender<Event>,
+    is_stopped: Arc<AtomicBool>,
 }
 
 /// A folder inside an entry, while the entry is measured.
@@ -108,6 +130,7 @@ impl Scanner {
             device,
             counted: HashSet::new(),
             events,
+            is_stopped: Arc::default(),
         }
     }
 
@@ -135,6 +158,9 @@ impl Scanner {
         }];
         let mut index = 0;
         while is_dir && index < folders.len() {
+            if self.is_stopped.load(Ordering::Relaxed) {
+                return Err(Stopped);
+            }
             let path = folders[index].path.clone();
             match fs::read_dir(&path) {
                 Ok(items) => {
@@ -256,10 +282,10 @@ mod tests {
     }
 
     fn scan(root: &Path) -> (Vec<Entry>, Vec<Skipped>) {
-        collect(start(root).unwrap())
+        collect(&start(root).unwrap().events)
     }
 
-    fn collect(events: Receiver<Event>) -> (Vec<Entry>, Vec<Skipped>) {
+    fn collect(events: &Receiver<Event>) -> (Vec<Entry>, Vec<Skipped>) {
         let (mut entries, mut skipped) = (Vec::new(), Vec::new());
         for event in events {
             match event {
@@ -420,7 +446,7 @@ mod tests {
         drop(scanner);
 
         assert!(item.is_none());
-        let (_, skipped) = collect(receiver);
+        let (_, skipped) = collect(&receiver);
         assert_eq!(skipped[0].path, Path::new("folder"));
     }
 
@@ -433,7 +459,7 @@ mod tests {
         scanner.skip_unreadable("gone".into(), gone).unwrap();
         drop(scanner);
 
-        let (_, skipped) = collect(receiver);
+        let (_, skipped) = collect(&receiver);
         assert!(skipped.is_empty());
     }
 
@@ -452,10 +478,26 @@ mod tests {
 
         run_on(|actual| actual + 1, events).unwrap();
 
-        let (entries, skipped) = collect(receiver);
+        let (entries, skipped) = collect(&receiver);
         assert!(entries.is_empty());
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].reason.to_string(), "on another disk");
+    }
+
+    #[test]
+    fn stops_inside_a_folder_when_the_scan_is_dropped() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("folder")).unwrap();
+        let (events, receiver) = mpsc::channel();
+        let mut scanner = Scanner::new(fs::metadata(root.path()).unwrap().dev(), events);
+        drop(Scan {
+            events: receiver,
+            is_stopped: Arc::clone(&scanner.is_stopped),
+        });
+        let item = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        let metadata = item.metadata().unwrap();
+
+        assert!(scanner.measure(&item, &metadata).is_err());
     }
 
     #[test]
