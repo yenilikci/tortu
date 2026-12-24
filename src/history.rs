@@ -100,9 +100,9 @@ pub(crate) struct History {
     pub(crate) folder: PathBuf,
 }
 
-/// The newest usable record before a day.
+/// The newest usable record of some days.
 #[derive(Debug, Default)]
-pub(crate) struct Previous {
+pub(crate) struct Newest {
     pub(crate) record: Option<(Date, Record)>,
     /// Newer records that could not be used, and why.
     pub(crate) damaged: Vec<(PathBuf, io::Error)>,
@@ -130,29 +130,29 @@ impl History {
         Ok(())
     }
 
-    /// Finds the newest record from before `date`. A damaged record does not
-    /// stop the search.
+    /// Finds the newest record of the days that `is_wanted` accepts. A damaged
+    /// record does not stop the search.
     ///
     /// # Errors
     ///
     /// Returns an error if the folder cannot be listed.
-    pub(crate) fn before(&self, date: Date) -> io::Result<Previous> {
+    pub(crate) fn newest(&self, is_wanted: impl Fn(&Date) -> bool) -> io::Result<Newest> {
         let mut days = BTreeSet::new();
         for file in fs::read_dir(&self.folder)? {
-            days.extend(day_of(&file?.file_name()).filter(|day| *day < date));
+            days.extend(day_of(&file?.file_name()).filter(&is_wanted));
         }
-        let mut previous = Previous::default();
+        let mut newest = Newest::default();
         for day in days.into_iter().rev() {
             let path = self.folder.join(format!("{day}.tsv"));
             match read(&path) {
                 Ok(record) => {
-                    previous.record = Some((day, record));
+                    newest.record = Some((day, record));
                     break;
                 }
-                Err(error) => previous.damaged.push((path, error)),
+                Err(error) => newest.damaged.push((path, error)),
             }
         }
-        Ok(previous)
+        Ok(newest)
     }
 }
 
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_newest_usable_record_before_a_day() {
+    fn finds_the_newest_usable_record() {
         let root = tempdir().unwrap();
         let history = history(root.path());
         for (day, total) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
@@ -344,13 +344,13 @@ mod tests {
         fs::write(&damaged, "tortu-history 1\nbroken").unwrap();
         fs::write(history.folder.join("notes.tsv"), "").unwrap();
 
-        let previous = history.before(date(2026, 12, 4)).unwrap();
+        let newest = history.newest(|day| day.day() < 4).unwrap();
 
-        assert_eq!(previous.record, Some((date(2026, 12, 2), record(20))));
-        assert_eq!(previous.damaged.len(), 1);
-        assert_eq!(previous.damaged[0].0, damaged);
-        assert_eq!(previous.damaged[0].1.to_string(), "line 2 is not valid");
-        let none = history.before(date(2026, 12, 1)).unwrap();
+        assert_eq!(newest.record, Some((date(2026, 12, 2), record(20))));
+        assert_eq!(newest.damaged.len(), 1);
+        assert_eq!(newest.damaged[0].0, damaged);
+        assert_eq!(newest.damaged[0].1.to_string(), "line 2 is not valid");
+        let none = history.newest(|day| day.day() < 1).unwrap();
         assert_eq!(none.record, None);
     }
 

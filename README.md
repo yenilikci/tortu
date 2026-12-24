@@ -4,7 +4,7 @@
 
 Shows what is filling your disk as a terminal aquarium and helps you clean it up safely
 
-> **Early development.** The aquarium, `tortu scan` and `tortu record` work. The growth report and the clean-up are not built yet.
+> **Early development.** The aquarium, `tortu scan` and `tortu record` work. The clean-up is not built yet.
 
 ## Install
 
@@ -60,9 +60,14 @@ tortu record
 ```text
 Your home folder takes 48.2 GB.
 Since 2026-12-18: +8.3 GB
+  +7.1 GB  ~/Downloads/backup.zip
+  +1.4 GB  ~/Library/Caches
+-200.0 MB  ~/old-project
 ```
 
-This saves the size of every file and folder of 10 MB or more in your home folder, one record a day. Start early: a change can only be shown between two records. On macOS, your terminal may ask for access to some folders. tortu works without it and says how much it could not read.
+This saves the size of every file and folder of 10 MB or more in your home folder, one record a day, and compares it with the record before. The report names what explains the change: it goes down into a folder as long as a few things inside make up at least 80% of its growth. What only one of the two scans could read does not count as a change.
+
+Start early: a change can only be shown between two records. On macOS, your terminal may ask for access to some folders. tortu works without it and says how much it could not read.
 
 ## Privacy and safety
 

@@ -2,7 +2,6 @@
 
 use std::{
     cmp::Reverse,
-    env,
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -10,14 +9,15 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use history::{History, Record};
 
 mod animal;
 mod app;
 mod canvas;
 mod format;
+mod growth;
 mod history;
 mod noise;
+mod report;
 mod scan;
 mod scene;
 mod tank;
@@ -46,7 +46,7 @@ enum Command {
         #[arg(default_value = ".")]
         folder: PathBuf,
     },
-    /// Save the sizes in your home folder, to see later what grew.
+    /// Save the sizes in your home folder, and show what grew since another day.
     ///
     /// Keeps one record a day of the files and folders of 10 MB or more. The
     /// records stay on this computer.
@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Scan { folder }) => list(&folder, out, notes),
-        Some(Command::Record) => record(out, notes),
+        Some(Command::Record) => report::record(out, notes),
         None => app::run(&cli.folder).map_err(|source| Error::Show {
             path: cli.folder,
             source,
@@ -126,50 +126,6 @@ fn list(folder: &Path, out: &mut impl Write, notes: &mut impl Write) -> Result<(
             let path = format::printable(item.path.as_os_str());
             writeln!(notes, "  {path}: {}", item.reason)?;
         }
-    }
-    Ok(())
-}
-
-/// Saves today's sizes and writes how the total changed to `out`.
-fn record(out: &mut impl Write, notes: &mut impl Write) -> Result<(), Error> {
-    let home = env::home_dir().ok_or(Error::NoHome)?;
-    writeln!(notes, "Scanning {}", format::printable(home.as_os_str()))?;
-    let (entries, skipped) = measure(&home)?;
-    let record = Record::new(&home, entries, skipped);
-
-    let xdg = env::var_os("XDG_DATA_HOME");
-    let folder = history::data_folder(&home, xdg, cfg!(target_os = "macos"));
-    let history = History { folder };
-    let today = jiff::ZonedDateTime::now().date();
-    let previous = history
-        .save(today, &record)
-        .and_then(|()| history.before(today))
-        .map_err(|source| Error::History {
-            path: history.folder.clone(),
-            source,
-        })?;
-
-    let total = record.total();
-    writeln!(out, "Your home folder takes {}.", format::size(total))?;
-    match &previous.record {
-        Some((day, old)) => {
-            let change = format::change(old.total(), total);
-            writeln!(out, "Since {day}: {change}")?;
-            if old.unreadable != record.unreadable {
-                let note = "The change is not exact: access differed between the days.";
-                writeln!(notes, "{note}")?;
-            }
-        }
-        None => writeln!(out, "This is the first record. Run it again another day.")?,
-    }
-    for (path, error) in &previous.damaged {
-        let path = format::printable(path.as_os_str());
-        writeln!(notes, "Ignored a damaged record, {path}: {error}")?;
-    }
-    if !record.unreadable.is_empty() {
-        let count = record.unreadable.len();
-        let hint = "`tortu scan ~` lists them.";
-        writeln!(notes, "Not counted: {count} unreadable. {hint}")?;
     }
     Ok(())
 }

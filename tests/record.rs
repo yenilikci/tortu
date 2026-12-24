@@ -70,30 +70,40 @@ fn saves_the_first_record() {
 
 #[test]
 fn compares_with_the_newest_usable_record() {
-    let home = home(&[
-        ("2020-01-01.tsv", "tortu-history 1\n2000000\t\n"),
-        ("2020-01-02.tsv", "broken"),
-    ]);
+    let old = "tortu-history 1\n82000000\t\n60000000\told/film\n60000000\told\n";
+    let home = home(&[("2020-01-01.tsv", old), ("2020-01-02.tsv", "broken")]);
+    fs::write(home.path().join("work/disk"), vec![7; 50_000_000]).unwrap();
 
     let (success, out, err) = record(home.path());
 
     assert!(success, "{err}");
-    assert!(out.contains("Since 2020-01-01: +10.0 MB"), "{out}");
+    let lines: Vec<_> = out.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "Since 2020-01-01: -19.9 MB",
+            " +50.0 MB  ~/work/disk",
+            " -60.0 MB  ~/old/film",
+        ],
+        "{out}"
+    );
     assert!(err.contains("2020-01-02.tsv: line 1 is not valid"), "{err}");
 }
 
 #[test]
-fn says_when_the_change_is_not_exact() {
-    let home = home(&[("2020-01-01.tsv", "tortu-history 1\n2000000\t\n")]);
+fn a_locked_folder_does_not_count_as_a_change() {
+    let old = "tortu-history 1\n42000000\t\n30000000\tlocked\n";
+    let home = home(&[("2020-01-01.tsv", old)]);
     let locked = home.path().join("locked");
     fs::create_dir(&locked).unwrap();
     fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
 
-    let (success, _, err) = record(home.path());
+    let (success, out, err) = record(home.path());
     fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
 
     assert!(success, "{err}");
-    assert!(err.contains("The change is not exact"), "{err}");
+    assert!(!out.contains("locked"), "{out}");
+    assert!(err.contains("Left out of the change: 1, "), "{err}");
     assert!(err.contains("Not counted: 1 "), "{err}");
 }
 
