@@ -4,7 +4,7 @@
 
 Shows what is filling your disk as a terminal aquarium and helps you clean it up safely
 
-> **Early development.** The aquarium, `tortu scan` and `tortu record` work. The clean-up is not built yet.
+> **Early development.** The aquarium, `tortu scan`, `tortu record` and `tortu summary` work. The clean-up is not built yet.
 
 ## Install
 
@@ -67,13 +67,25 @@ Since 2026-12-18: +8.3 GB
 
 This saves the size of every file and folder of 10 MB or more in your home folder, one record a day, and compares it with the record before. The report names what explains the change: it goes down into a folder as long as a few things inside make up at least 80% of its growth. What only one of the two scans could read does not count as a change.
 
-Start early: a change can only be shown between two records. On macOS, your terminal may ask for access to some folders. tortu works without it and says how much it could not read.
+Start early: a change can only be shown between two records.
+
+```sh
+tortu summary
+```
+
+This shows the newest record and what changed since the one before, without a scan, so it is instant. If there is no record of today yet, one is made in the background for the next time. To see it in every new terminal, add this line to `~/.zshrc` or `~/.bashrc` yourself; tortu never changes these files:
+
+```sh
+command -v tortu > /dev/null && tortu summary
+```
+
+On macOS, your terminal may ask for access to some folders. tortu works without it and says how much it could not read.
 
 ## Privacy and safety
 
 - tortu makes no network connections.
 - The aquarium and `tortu scan` only read. They do not change, move or delete anything.
-- `tortu record` writes only its own records. They hold names and sizes of your files, stay on your computer, and only your user account can read them.
+- `tortu record` and `tortu summary` write only the records of tortu. They hold names and sizes of your files, stay on your computer, and only your user account can read them.
 - The records are in `~/Library/Application Support/tortu/history` on macOS and `~/.local/share/tortu/history` on Linux (or below `$XDG_DATA_HOME`). Delete that folder to remove them.
 
 ## Development

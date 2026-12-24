@@ -9,13 +9,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt::Write as _,
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, File},
     io::{self, Write as _},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::DirBuilderExt,
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use jiff::civil::Date;
@@ -24,6 +25,8 @@ use tempfile::NamedTempFile;
 use crate::scan::{Entry, SkipReason, Skipped};
 
 const HEADER: &str = "tortu-history 1";
+/// After this time a background scan must have failed, so another may start.
+const LONGEST_SCAN: Duration = Duration::from_secs(60 * 60);
 
 /// The sizes of one day.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -116,29 +119,62 @@ impl History {
     /// Returns an error if the folder or the file cannot be written. An
     /// earlier record is still complete then.
     pub(crate) fn save(&self, date: Date, record: &Record) -> io::Result<()> {
-        // Names of files are private, so only the user may read the records.
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.folder)?;
+        self.create_folder()?;
         // Written elsewhere and then renamed, so no record is ever half done.
         // The temporary file starts out readable by the user only.
         let mut file = NamedTempFile::new_in(&self.folder)?;
         file.write_all(record.to_text().as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(self.folder.join(format!("{date}.tsv")))?;
+        // This scan is done, whoever started it. Without a mark, there is
+        // nothing to remove.
+        let _ = fs::remove_file(self.mark());
         Ok(())
     }
 
-    /// Finds the newest record of the days that `is_wanted` accepts. A damaged
-    /// record does not stop the search.
+    /// Names of files are private, so only the user may read the records.
+    fn create_folder(&self) -> io::Result<()> {
+        let mut folder = DirBuilder::new();
+        folder.recursive(true).mode(0o700).create(&self.folder)
+    }
+
+    /// A file that is there while a scan runs in the background.
+    fn mark(&self) -> PathBuf {
+        self.folder.join("scanning")
+    }
+
+    /// Marks that a background scan starts, or returns false if one is running
+    /// already. Every new terminal window may ask for one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder or the mark cannot be written.
+    pub(crate) fn claim_scan(&self) -> io::Result<bool> {
+        self.create_folder()?;
+        let started = fs::metadata(self.mark()).and_then(|mark| mark.modified());
+        let age = started.ok().and_then(|time| time.elapsed().ok());
+        if age.is_some_and(|age| age > LONGEST_SCAN) {
+            fs::remove_file(self.mark())?;
+        }
+        match File::create_new(self.mark()) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            mark => mark.map(|_| true),
+        }
+    }
+
+    /// Finds the newest record of the days that `is_wanted` accepts. Neither a
+    /// damaged record nor a missing folder is an error.
     ///
     /// # Errors
     ///
     /// Returns an error if the folder cannot be listed.
     pub(crate) fn newest(&self, is_wanted: impl Fn(&Date) -> bool) -> io::Result<Newest> {
         let mut days = BTreeSet::new();
-        for file in fs::read_dir(&self.folder)? {
+        let files = match fs::read_dir(&self.folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Newest::default()),
+            files => files?,
+        };
+        for file in files {
             days.extend(day_of(&file?.file_name()).filter(&is_wanted));
         }
         let mut newest = Newest::default();
@@ -331,6 +367,35 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(&history.folder), 0o700);
+    }
+
+    #[test]
+    fn one_background_scan_runs_at_a_time() {
+        let root = tempdir().unwrap();
+        let history = history(root.path());
+
+        assert!(history.claim_scan().unwrap());
+        assert!(!history.claim_scan().unwrap());
+
+        history.save(date(2026, 12, 24), &record(1)).unwrap();
+        assert!(history.claim_scan().unwrap(), "the first one is done");
+
+        let hours_ago = std::time::SystemTime::now() - LONGEST_SCAN * 2;
+        let mark = File::options().write(true).open(history.mark()).unwrap();
+        mark.set_modified(hours_ago).unwrap();
+        assert!(history.claim_scan().unwrap(), "the second one failed");
+        assert!(!history.claim_scan().unwrap());
+    }
+
+    #[test]
+    fn finds_nothing_before_the_first_record() {
+        let root = tempdir().unwrap();
+        let newest = history(root.path()).newest(|_| true).unwrap();
+        assert_eq!(newest.record, None);
+
+        fs::create_dir(root.path().join("data")).unwrap();
+        fs::write(history(root.path()).folder, "in the way").unwrap();
+        assert!(history(root.path()).newest(|_| true).is_err());
     }
 
     #[test]

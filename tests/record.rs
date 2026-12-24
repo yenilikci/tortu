@@ -1,10 +1,12 @@
-//! Runs `tortu record` on a home folder made for the test.
+//! Runs `tortu record` and `tortu summary` on a home folder made for the test.
 
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::{Duration, Instant},
 };
 
 use tempfile::{TempDir, tempdir};
@@ -22,8 +24,12 @@ fn records(home: &Path) -> PathBuf {
 
 /// The exit status, and the text on standard output and standard error.
 fn record(home: &Path) -> (bool, String, String) {
+    run("record", home)
+}
+
+fn run(command: &str, home: &Path) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_tortu"))
-        .arg("record")
+        .arg(command)
         .env("HOME", home)
         .env_remove("XDG_DATA_HOME")
         .output()
@@ -48,6 +54,16 @@ fn home(old: &[(&str, &str)]) -> TempDir {
     home
 }
 
+/// The names of the files next to the records, in order.
+fn files(home: &Path) -> Vec<String> {
+    let files = fs::read_dir(records(home)).unwrap();
+    let mut names: Vec<_> = files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn saves_the_first_record() {
     let home = home(&[]);
@@ -56,10 +72,10 @@ fn saves_the_first_record() {
 
     assert!(success, "{err}");
     assert!(out.starts_with("Your home folder takes 12.0 MB."), "{out}");
-    assert!(out.contains("This is the first record."), "{out}");
-    let files: Vec<_> = fs::read_dir(records(home.path())).unwrap().collect();
+    assert!(out.contains("There is no older record"), "{out}");
+    let files = files(home.path());
     assert_eq!(files.len(), 1);
-    let text = fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+    let text = fs::read_to_string(records(home.path()).join(&files[0])).unwrap();
     let paths: Vec<_> = text
         .lines()
         .skip(1)
@@ -116,5 +132,88 @@ fn fails_when_the_records_cannot_be_saved() {
 
     assert!(!success);
     assert_eq!(out, "");
+    assert!(err.contains("error: cannot use the records in "), "{err}");
+}
+
+#[test]
+fn a_summary_scans_in_the_background_once() {
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("video"), vec![7; 12_000_000]).unwrap();
+
+    let (success, out, err) = run("summary", home.path());
+
+    assert!(success, "{err}");
+    assert_eq!(out, "There is no record of your home folder yet.\n");
+    assert!(err.contains("Scanning in the background"), "{err}");
+    let end = Instant::now() + Duration::from_secs(30);
+    while files(home.path()).contains(&"scanning".into()) {
+        assert!(Instant::now() < end, "the scan did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let (success, out, err) = run("summary", home.path());
+
+    assert!(success, "{err}");
+    assert!(
+        out.starts_with("Your home folder took 12.0 MB on "),
+        "{out}"
+    );
+    assert!(out.contains("There is no older record"), "{out}");
+    assert_eq!(err, "", "the record is of today");
+}
+
+#[test]
+fn a_summary_shows_the_newest_two_records() {
+    let home = home(&[
+        ("2020-01-01.tsv", "tortu-history 1\n20000000\t\n"),
+        ("2020-01-02.tsv", "broken"),
+        (
+            "2020-01-03.tsv",
+            "tortu-history 1\n1020000000\t\n1000000000\tfilms\n",
+        ),
+        ("2020-01-04.tsv", "broken"),
+        ("scanning", ""),
+    ]);
+    let before = files(home.path());
+
+    let (success, out, err) = run("summary", home.path());
+
+    assert!(success, "{err}");
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "Your home folder took 1.0 GB on 2020-01-03.",
+            "Since 2020-01-01: +1.0 GB",
+            "  +1.0 GB  ~/films",
+        ]
+    );
+    assert_eq!(err.matches("Ignored a damaged record").count(), 2, "{err}");
+    assert!(!err.contains("Scanning"), "another scan is running: {err}");
+    assert_eq!(files(home.path()), before);
+}
+
+#[test]
+fn a_summary_fails_when_the_records_cannot_be_used() {
+    let home = tempdir().unwrap();
+    fs::write(home.path().join(DATA.0), "in the way").unwrap();
+
+    let (success, _, err) = run("summary", home.path());
+
+    assert!(!success);
+    assert!(err.contains("error: cannot use the records in "), "{err}");
+}
+
+#[test]
+fn a_summary_says_when_it_cannot_start_a_scan() {
+    let home = home(&[("2020-01-01.tsv", "tortu-history 1\n20000000\t\n")]);
+    let folder = records(home.path());
+    fs::set_permissions(&folder, Permissions::from_mode(0o500)).unwrap();
+
+    let (success, out, err) = run("summary", home.path());
+    fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
+
+    assert!(!success);
+    assert!(out.contains(" took 20.0 MB on 2020-01-01."), "{out}");
     assert!(err.contains("error: cannot use the records in "), "{err}");
 }

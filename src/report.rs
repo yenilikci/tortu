@@ -3,7 +3,9 @@
 use std::{
     env,
     io::{self, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use jiff::civil::Date;
@@ -34,6 +36,24 @@ impl Home {
         Ok(Self { path, history })
     }
 
+    /// Starts `tortu record` in the background, or returns false if it runs
+    /// already.
+    fn start_scan(&self) -> io::Result<bool> {
+        if !self.history.claim_scan()? {
+            return Ok(false);
+        }
+        let mut record = Command::new(env::current_exe()?);
+        // In a group of its own, so that it goes on when the terminal closes.
+        record.arg("record").process_group(0);
+        // Not in the current folder, which may be on a disk to eject.
+        record.current_dir(&self.path);
+        record.stdin(Stdio::null());
+        record.stdout(Stdio::null()).stderr(Stdio::null());
+        // Nothing waits for it, because this program ends first.
+        record.spawn()?;
+        Ok(true)
+    }
+
     fn error(&self, source: io::Error) -> Error {
         let path = self.history.folder.clone();
         Error::History { path, source }
@@ -49,7 +69,7 @@ pub(crate) fn record(out: &mut impl Write, notes: &mut impl Write) -> Result<(),
     let (entries, skipped) = measure(&home.path)?;
     let record = Record::new(&home.path, entries, skipped);
 
-    let today = jiff::ZonedDateTime::now().date();
+    let today = today();
     let previous = home
         .history
         .save(today, &record)
@@ -67,6 +87,37 @@ pub(crate) fn record(out: &mut impl Write, notes: &mut impl Write) -> Result<(),
     Ok(())
 }
 
+/// Writes what the newest record tells, without a scan. If it is not of today,
+/// a scan starts in the background, so this never takes long.
+pub(crate) fn summary(out: &mut impl Write, notes: &mut impl Write) -> Result<(), Error> {
+    let home = Home::find()?;
+    let find = |is_wanted: &dyn Fn(&Date) -> bool| {
+        let newest = home.history.newest(is_wanted);
+        newest.map_err(|source| home.error(source))
+    };
+    let today = today();
+    let newest = find(&|day| *day <= today)?;
+    if let Some((day, record)) = &newest.record {
+        let total = format::size(record.total());
+        writeln!(out, "Your home folder took {total} on {day}.")?;
+        let previous = find(&|it| it < day)?;
+        write_changes(&home.path, &previous, record, out, notes)?;
+    } else {
+        writeln!(out, "There is no record of your home folder yet.")?;
+    }
+    write_damaged(&newest, notes)?;
+
+    let is_current = newest.record.is_some_and(|(day, _)| day == today);
+    if !is_current && home.start_scan().map_err(|source| home.error(source))? {
+        writeln!(notes, "Scanning in the background for the next summary.")?;
+    }
+    Ok(())
+}
+
+fn today() -> Date {
+    jiff::ZonedDateTime::now().date()
+}
+
 /// Writes what changed from the previous record to `record`.
 fn write_changes(
     home: &Path,
@@ -77,9 +128,13 @@ fn write_changes(
 ) -> io::Result<()> {
     match &previous.record {
         Some((day, old)) => write_change(home, *day, &Comparison::new(old, record), out, notes)?,
-        None => writeln!(out, "This is the first record. Run it again another day.")?,
+        None => writeln!(out, "There is no older record to compare it with yet.")?,
     }
-    for (path, error) in &previous.damaged {
+    write_damaged(previous, notes)
+}
+
+fn write_damaged(newest: &Newest, notes: &mut impl Write) -> io::Result<()> {
+    for (path, error) in &newest.damaged {
         let path = format::printable(path.as_os_str());
         writeln!(notes, "Ignored a damaged record, {path}: {error}")?;
     }

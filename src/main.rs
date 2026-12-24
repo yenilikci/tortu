@@ -51,6 +51,10 @@ enum Command {
     /// Keeps one record a day of the files and folders of 10 MB or more. The
     /// records stay on this computer.
     Record,
+    /// Show at once what the last record tells, for the start of a terminal.
+    ///
+    /// If there is no record of today yet, one is made in the background.
+    Summary,
 }
 
 /// Errors this program reports to the user.
@@ -74,6 +78,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Some(Command::Scan { folder }) => list(&folder, out, notes),
         Some(Command::Record) => report::record(out, notes),
+        Some(Command::Summary) => report::summary(out, notes),
         None => app::run(&cli.folder).map_err(|source| Error::Show {
             path: cli.folder,
             source,
