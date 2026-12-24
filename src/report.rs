@@ -13,7 +13,7 @@ use jiff::civil::Date;
 use crate::{
     Error, format,
     growth::{Baseline, Comparison},
-    history::{self, History, Newest, Record},
+    history::{Found, History, Record},
     measure,
 };
 
@@ -30,11 +30,7 @@ struct Home {
 impl Home {
     fn find() -> Result<Self, Error> {
         let path = env::home_dir().ok_or(Error::NoHome)?;
-        let xdg = env::var_os("XDG_DATA_HOME");
-        let folder = history::data_folder(&path, xdg, cfg!(target_os = "macos"));
-        let history = History {
-            folder: folder.join("tortu/history"),
-        };
+        let history = History::of(&path);
         Ok(Self { path, history })
     }
 
@@ -126,14 +122,14 @@ pub(crate) fn baseline() -> Option<Baseline> {
     Baseline::new(&home.path, day, record).ok()
 }
 
-fn today() -> Date {
+pub(crate) fn today() -> Date {
     jiff::ZonedDateTime::now().date()
 }
 
 /// Writes what changed from the previous record to `record`.
 fn write_changes(
     home: &Path,
-    previous: &Newest,
+    previous: &Found,
     record: &Record,
     out: &mut impl Write,
     notes: &mut impl Write,
@@ -145,7 +141,7 @@ fn write_changes(
     write_damaged(previous, notes)
 }
 
-fn write_damaged(newest: &Newest, notes: &mut impl Write) -> io::Result<()> {
+fn write_damaged(newest: &Found, notes: &mut impl Write) -> io::Result<()> {
     for (path, error) in &newest.damaged {
         let path = format::printable(path.as_os_str());
         writeln!(notes, "Ignored a damaged record, {path}: {error}")?;

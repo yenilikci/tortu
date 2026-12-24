@@ -14,14 +14,14 @@ use ratatui::{
 use crate::{
     app::{App, Cleanup},
     format, review,
-    scan::Entry,
+    scan::{Entry, LARGE_BYTES},
     tank::{self, Swimmer},
     theme::Colors,
 };
 
 /// The keys, the most important first, because a narrow window has no room for
 /// the last ones.
-const KEYS: [(&str, &str); 8] = [
+const KEYS: [(&str, &str); 9] = [
     ("Tab", "next"),
     ("Enter", "open"),
     ("Backspace", "up"),
@@ -29,10 +29,24 @@ const KEYS: [(&str, &str); 8] = [
     TRASH,
     ("L", "list"),
     ("Q", "quit"),
+    DAY,
     ("Esc", "clear"),
 ];
 /// Shown only when something is in the basket.
 const TRASH: (&str, &str) = ("T", "trash");
+/// To an earlier day and back. `[` and `]` do the same, but many keyboards need
+/// two keys for them.
+const DAY: (&str, &str) = ("← →", "day");
+/// The keys on an earlier day, where nothing can move to the Trash.
+const PAST_KEYS: [(&str, &str); 7] = [
+    ("Tab", "next"),
+    ("Enter", "open"),
+    ("Backspace", "up"),
+    DAY,
+    ("L", "list"),
+    ("Q", "quit"),
+    ("Esc", "today"),
+];
 
 /// How to read the picture, while no entry is selected.
 const LEGEND: [(&str, &str); 4] = [
@@ -86,20 +100,32 @@ fn draw_folder(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
     };
     frame.render_widget(line, info);
     let has_basket = !app.basket.items().is_empty();
-    let keys = KEYS.into_iter().filter(|key| has_basket || *key != TRASH);
-    frame.render_widget(key_line(keys.collect(), colors, help.width), help);
+    let keys = if app.past.is_some() {
+        PAST_KEYS.to_vec()
+    } else {
+        let keys = KEYS.into_iter().filter(|key| has_basket || *key != TRASH);
+        keys.collect()
+    };
+    frame.render_widget(key_line(keys, colors, help.width), help);
 }
 
 /// The folder on the left, and what the scan found on the right.
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let colors = app.colors;
     let count = app.tank.entries().len();
-    let mut facts = vec![
-        Span::styled(format::size(app.tank.bytes()), colors.number()),
-        Span::raw(format!("  {} ", format::items(count))),
-    ];
+    let mut facts = match total(app) {
+        Some(bytes) => vec![
+            Span::styled(format::size(bytes), colors.number()),
+            Span::raw(format!("  {} ", format::items(count))),
+        ],
+        None => vec![Span::raw("not in this record ")],
+    };
     let basket = app.basket.items().len();
-    if basket > 0 {
+    if let Some(past) = &app.past {
+        let title = format!(" {} ", past.title());
+        facts.insert(0, Span::styled(title, colors.selected()));
+        facts.insert(1, Span::raw("  "));
+    } else if basket > 0 {
         let size = format::size(app.basket.bytes());
         let text = format!(" basket: {basket}, {size} ");
         facts.insert(0, Span::styled(text, colors.selected()));
@@ -120,14 +146,25 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Span::styled(folder, colors.strong()), area);
 }
 
+/// The size of the folder. A record knows it also when most of what is inside
+/// is too small for the record, and does not know every folder.
+fn total(app: &App) -> Option<u64> {
+    match &app.past {
+        Some(past) => past.size(&app.folder),
+        None => Some(app.tank.bytes()),
+    }
+}
+
 /// How to read the picture or the list. What grew comes first, because a narrow
 /// window has no room for the last ones.
 fn legend(app: &App, is_list: bool, width: u16) -> Line<'static> {
     let since = since(app).map(|day| format!("grew since {day}"));
     let sign = if is_list { "+" } else { "fat" };
     let growth = since.iter().map(|since| (sign, since.as_str()));
+    let least = format!("under {}", format::size(LARGE_BYTES));
+    let missing = app.past.iter().map(|_| ("missing", least.as_str()));
     let picture = LEGEND.into_iter().filter(|_| !is_list);
-    let words = growth.chain(picture).collect();
+    let words = growth.chain(missing).chain(picture).collect();
     pairs(
         words,
         " = ",
@@ -143,8 +180,13 @@ pub(crate) fn key_line(keys: Vec<(&str, &str)>, colors: Colors, width: u16) -> L
 
 /// Since when something here grew, or nothing if nothing did.
 fn since(app: &App) -> Option<Date> {
-    let baseline = app.baseline.as_ref().filter(|_| app.tank.has_growth())?;
-    Some(baseline.day)
+    if !app.tank.has_growth() {
+        return None;
+    }
+    match &app.past {
+        Some(past) => past.since(),
+        None => app.baseline.as_ref().map(|it| it.day),
+    }
 }
 
 /// Pairs of words in two styles, as many as fit on one line.
@@ -174,7 +216,7 @@ fn pairs(
 /// What is known about the selected entry.
 fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
     let (entry, colors) = (&swimmer.entry, app.colors);
-    let percent = entry.bytes.saturating_mul(100) / app.tank.bytes().max(1);
+    let percent = entry.bytes.saturating_mul(100) / total(app).unwrap_or_default().max(1);
     let name = format::shorten(&format::name(entry), 40);
     let growth = match since(app) {
         Some(day) if swimmer.grown > 0 => {
@@ -182,7 +224,10 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         }
         _ => String::new(),
     };
-    let hint = app.basket.hint(&app.folder.join(&entry.name), entry);
+    let hint = match app.past {
+        Some(_) => None,
+        None => app.basket.hint(&app.folder.join(&entry.name), entry),
+    };
     let meaning = hint.unwrap_or_else(|| tank::species(entry, now).meaning().into());
     Line::from(vec![
         Span::styled(format!(" {name} "), colors.selected()),
@@ -268,6 +313,7 @@ pub(crate) mod tests {
     use crate::{
         growth::Baseline,
         history::Record,
+        past, report,
         scan::{SkipReason, Skipped},
     };
 
@@ -337,8 +383,9 @@ pub(crate) mod tests {
     fn shows_what_is_in_the_basket() {
         let (mut app, _root) = app(&[("a.txt", 3_000_000, 90), ("target/", 2_000_000, 3)]);
         let rows = picture(&app, 80, 30);
-        let keys = " Tab next   Enter open   Backspace up   Space basket   L list   Q quit";
-        assert_eq!(rows[29].trim_end(), keys);
+        let keys =
+            " Tab next   Enter open   Backspace up   Space basket   L list   Q quit   ← → day";
+        assert_eq!(rows[29], keys);
 
         let entry = Entry::example("target/", 2_000_000, 3);
         app.basket.toggle(&app.folder, &entry).unwrap();
@@ -394,6 +441,32 @@ pub(crate) mod tests {
             rows[1]
         );
         assert!(rows[2].trim_end().ends_with(" a.txt"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn shows_an_earlier_day() {
+        let new = "900000000\t\n600000000\twork/\t0\n";
+        let (records, home, _root) = past::tests::records(&[(2, new), (5, "90000000\t\n")]);
+        let past = records.before(report::today()).unwrap().unwrap();
+        let (day, since) = (past.day, past.since().unwrap());
+        let (mut app, _other) = app(&[]);
+        app.tank.add(past.entries(&home));
+        (app.folder, app.past) = (home, Some(past));
+
+        let rows = picture(&app, 100, 30);
+        let facts = format!(" {day}, 2 days ago   900.0 MB  1 item ");
+        assert!(rows[0].ends_with(&facts), "{}", rows[0]);
+        let words = format!(" fat = grew since {since}   missing = under 10.0 MB   deeper");
+        assert!(rows[28].starts_with(&words), "{}", rows[28]);
+        let keys = " Tab next   Enter open   Backspace up   ← → day   L list   Q quit   Esc today";
+        assert_eq!(picture(&app, 80, 30)[29].trim_end(), keys);
+
+        app.selected = Some("work".into());
+        let facts = &picture(&app, 100, 30)[28];
+        assert!(facts.contains("  66% of this folder"), "{facts}");
+        app.folder.push("gone");
+        let rows = picture(&app, 100, 30);
+        assert!(rows[0].ends_with("  not in this record "), "{}", rows[0]);
     }
 
     #[test]

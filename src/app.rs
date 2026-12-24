@@ -25,6 +25,7 @@ use crate::{
     basket::{Basket, Item, Refusal},
     format,
     growth::Baseline,
+    past::{Past, Records},
     report,
     scan::{self, Entry, Scan, Skipped},
     tank::{self, Tank},
@@ -34,6 +35,8 @@ use crate::{
 
 /// Time between two steps of the animals.
 const TICK: Duration = Duration::from_millis(60);
+/// Shown when the user wants to see the past of another folder.
+const ONLY_HOME: &str = "The records are only about your home folder.";
 
 /// Shows `folder` until the user quits.
 ///
@@ -54,7 +57,8 @@ pub(crate) fn run(folder: &Path) -> io::Result<()> {
 
 pub(crate) struct App {
     pub(crate) folder: PathBuf,
-    scan: Scan,
+    /// There is nothing to scan in the past.
+    scan: Option<Scan>,
     pub(crate) is_scanning: bool,
     pub(crate) tank: Tank,
     pub(crate) colors: Colors,
@@ -62,6 +66,9 @@ pub(crate) struct App {
     pub(crate) skipped: Vec<Skipped>,
     /// What to compare the sizes with, if there is a record.
     pub(crate) baseline: Option<Rc<Baseline>>,
+    records: Rc<Records>,
+    /// The earlier day on the screen, or nothing for today.
+    pub(crate) past: Option<Past>,
     /// A name and not a position, because the scan keeps adding entries.
     pub(crate) selected: Option<OsString>,
     pub(crate) shows_list: bool,
@@ -93,8 +100,10 @@ impl App {
         // The full path, so that every folder but the root has a parent.
         let folder = fs::canonicalize(folder)?;
         Ok(Self {
-            scan: scan::start(&folder)?,
+            scan: Some(scan::start(&folder)?),
             baseline,
+            records: Rc::new(Records::find()),
+            past: None,
             folder,
             is_scanning: true,
             tank: Tank::default(),
@@ -113,9 +122,10 @@ impl App {
         let mut next = Instant::now();
         while !self.is_done {
             self.receive();
+            let now = self.now();
             // The terminal shows the whole picture at once, and not half of it.
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-            let screen = terminal.draw(|frame| ui::draw(frame, &self, SystemTime::now()))?;
+            let screen = terminal.draw(|frame| ui::draw(frame, &self, now))?;
             let area = ui::water(screen.area);
             execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
             // After the screen, so that it shows what moves.
@@ -127,20 +137,29 @@ impl App {
                 self.press(key);
             }
             if Instant::now() >= next {
-                self.tank.swim(area, self.position(), SystemTime::now());
+                self.tank.swim(area, self.position(), now);
                 next = Instant::now() + TICK;
             }
         }
         Ok(())
     }
 
+    /// The time on the screen, which the ages count from.
+    fn now(&self) -> SystemTime {
+        let past = self.past.as_ref();
+        past.map_or_else(SystemTime::now, Past::now)
+    }
+
     /// Takes what the scan found since the last call. It stops early when there
     /// is a lot, so that the animals and the keys do not have to wait.
     fn receive(&mut self) {
+        let Some(scan) = &self.scan else {
+            return;
+        };
         let end = Instant::now() + TICK / 2;
         let mut entries = Vec::new();
         while self.is_scanning && Instant::now() < end {
-            match self.scan.events.try_recv() {
+            match scan.events.try_recv() {
                 Ok(scan::Event::Entry(entry)) => {
                     // What the scan left out inside the entry came before it.
                     let folder = &self.folder;
@@ -189,11 +208,19 @@ impl App {
     fn press_in_tank(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('l' | 'L') => self.shows_list = !self.shows_list,
+            KeyCode::Esc if self.selected.is_none() && self.past.is_some() => {
+                self.refresh(None);
+            }
             KeyCode::Esc => self.selected = None,
+            KeyCode::Char('[') | KeyCode::Left => self.travel(true),
+            KeyCode::Char(']') | KeyCode::Right => self.travel(false),
             KeyCode::Tab | KeyCode::Down => self.select(true),
             KeyCode::BackTab | KeyCode::Up => self.select(false),
             KeyCode::Enter => self.enter(),
             KeyCode::Backspace => self.leave(),
+            KeyCode::Char(' ' | 't' | 'T') if self.past.is_some() => {
+                self.message = Some("The basket is only for today. Esc goes there.".into());
+            }
             KeyCode::Char(' ') => self.pick(),
             KeyCode::Char('t' | 'T') => {
                 if self.basket.items().is_empty() {
@@ -246,17 +273,44 @@ impl App {
             Err(refusal) => report.stayed.push((item, refusal)),
         }
         if self.basket.items().is_empty() {
-            self.refresh();
+            // The sizes are not right any more.
+            self.refresh(None);
         }
     }
 
-    /// Scans again after a clean-up, because the sizes are not right any more.
-    fn refresh(&mut self) {
-        // The folder itself may be in the Trash now.
+    /// Scans the folder again, as it is today.
+    fn refresh(&mut self, selected: Option<OsString>) {
+        // The folder may be in the Trash, or only in the past.
         let mut folders = self.folder.ancestors();
         let folder = folders.find(|it| it.is_dir()).unwrap_or(Path::new("/"));
         let folder = folder.to_path_buf();
-        self.go(&folder, None);
+        self.go_today(&folder, selected);
+    }
+
+    /// Goes to the record before the day on the screen, or to the one after it.
+    /// After the newest record comes today.
+    fn travel(&mut self, is_back: bool) {
+        let day = self.past.as_ref().map(|it| it.day);
+        let found = match day {
+            _ if is_back => self.records.before(day.unwrap_or_else(report::today)),
+            Some(day) => self.records.after(day),
+            None => Ok(None),
+        };
+        let message = match found {
+            Ok(Some(past)) if past.covers(&self.folder) => {
+                self.past = Some(past);
+                let folder = self.folder.clone();
+                return self.go(&folder, self.selected.clone());
+            }
+            Ok(None) if day.is_some() && !is_back => return self.refresh(self.selected.clone()),
+            Ok(Some(_)) => ONLY_HOME.into(),
+            Ok(None) if is_back => {
+                "There is no older record. `tortu record` saves one a day.".into()
+            }
+            Ok(None) => "This is today.".into(),
+            Err(error) => format!("Cannot read the records: {error}"),
+        };
+        self.message = Some(message);
     }
 
     /// Puts the selected entry into the basket, or takes it out.
@@ -314,11 +368,34 @@ impl App {
         }
     }
 
-    /// Shows another folder, or a message if it cannot be read.
+    /// Shows another folder on the day that is on the screen.
     fn go(&mut self, folder: &Path, selected: Option<OsString>) {
+        let Some(past) = &self.past else {
+            return self.go_today(folder, selected);
+        };
+        if !past.covers(folder) {
+            self.message = Some(ONLY_HOME.into());
+            return;
+        }
+        let entries = past.entries(folder);
+        self.tank = self.tank_for(folder, true);
+        self.tank.add(entries);
+        // Without its receiver, the scan stops.
+        self.scan = None;
+        self.is_scanning = false;
+        self.skipped = Vec::new();
+        self.folder = folder.into();
+        self.selected = selected;
+    }
+
+    /// Scans another folder, or shows a message if it cannot be read.
+    fn go_today(&mut self, folder: &Path, selected: Option<OsString>) {
         match Self::open(folder, self.baseline.clone()) {
             Ok(app) => {
+                let tank = self.tank_for(&app.folder, false);
                 let before = mem::replace(self, app);
+                self.tank = tank;
+                self.records = before.records;
                 self.selected = selected;
                 self.shows_list = before.shows_list;
                 self.basket = before.basket;
@@ -329,6 +406,18 @@ impl App {
                 self.message = Some(format!("Cannot open {name}: {error}"));
             }
         }
+    }
+
+    /// An empty tank for `folder`. The animals stay in their places when it is
+    /// the folder on the screen.
+    fn tank_for(&mut self, folder: &Path, is_past: bool) -> Tank {
+        let tank = mem::take(&mut self.tank);
+        let tank = if folder == self.folder {
+            tank
+        } else {
+            Tank::default()
+        };
+        tank.on_another_day(is_past)
     }
 }
 
@@ -350,7 +439,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use crate::{history::Record, trash::Trash};
+    use crate::{history::Record, past, trash::Trash};
 
     /// Opens a folder with `large/inside` and `small`, and waits for the scan.
     /// Its Trash is in another temporary folder.
@@ -409,6 +498,98 @@ mod tests {
 
     fn selected(app: &App) -> Option<&str> {
         app.entry().and_then(|entry| entry.name.to_str())
+    }
+
+    /// The aquarium of a home folder with `now/`, and with these records.
+    fn with_records(days: &[(i64, &str)]) -> (App, PathBuf, TempDir) {
+        let (records, home, root) = past::tests::records(days);
+        fs::create_dir(home.join("now")).unwrap();
+        let mut app = App::open(&home, None).unwrap();
+        app.records = Rc::new(records);
+        wait(&mut app);
+        (app, home, root)
+    }
+
+    fn names(app: &App) -> Vec<&str> {
+        let names = app.tank.entries().map(|it| it.name.to_str().unwrap());
+        names.collect()
+    }
+
+    fn message(app: &App) -> &str {
+        app.message.as_deref().unwrap_or_default()
+    }
+
+    #[test]
+    fn goes_to_earlier_days_and_back() {
+        let (mut app, _, _root) = with_records(&[
+            (2, "90000000\t\n50000000\tb\n40000000\ta\n"),
+            (5, "70000000\t\n70000000\tb\n"),
+        ]);
+        let older = KeyCode::Char('[');
+        let newer = KeyCode::Char(']');
+        assert!(names(&app).contains(&"now"));
+
+        press(&mut app, &[older, KeyCode::Tab]);
+        assert_eq!(names(&app), ["b", "a"]);
+        assert_eq!(selected(&app), Some("b"));
+        assert!(app.tank.is_past && app.now() < SystemTime::now() - Duration::from_secs(99_999));
+        app.receive();
+
+        press(&mut app, &[older]);
+        assert_eq!(names(&app), ["b"]);
+        assert_eq!(selected(&app), Some("b"), "it is the same file");
+        press(&mut app, &[older]);
+        assert!(message(&app).starts_with("There is no older record."));
+
+        press(&mut app, &[KeyCode::Right]);
+        assert_eq!(names(&app), ["b", "a"]);
+        press(&mut app, &[newer]);
+        wait(&mut app);
+        assert!(names(&app).contains(&"now") && app.past.is_none() && !app.tank.is_past);
+        press(&mut app, &[newer]);
+        assert!(message(&app).starts_with("This is today."));
+    }
+
+    #[test]
+    fn opens_folders_that_are_only_in_the_past() {
+        let (mut app, home, _root) =
+            with_records(&[(2, "90000000\t\n50000000\tgone/\n40000000\tgone/film.mov\n")]);
+
+        press(&mut app, &[KeyCode::Left, KeyCode::Tab, KeyCode::Enter]);
+        assert_eq!(app.folder, home.join("gone"));
+        assert_eq!(names(&app), ["film.mov"]);
+        for key in [' ', 't'] {
+            press(&mut app, &[KeyCode::Tab, KeyCode::Char(key)]);
+            assert!(message(&app).starts_with("The basket is only for today."));
+            assert!(app.basket.items().is_empty() && app.cleanup.is_none());
+        }
+        press(&mut app, &[KeyCode::Backspace]);
+        assert_eq!(selected(&app), Some("gone"));
+        press(&mut app, &[KeyCode::Backspace]);
+        assert_eq!((message(&app), &app.folder), (ONLY_HOME, &home));
+
+        // Esc clears first, and then goes to what is left of the folder today.
+        press(&mut app, &[KeyCode::Enter, KeyCode::Tab, KeyCode::Esc]);
+        assert!(app.past.is_some() && app.selected.is_none());
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(app.past.is_none());
+        assert_eq!(app.folder, home);
+    }
+
+    #[test]
+    fn has_no_past_outside_the_home_folder() {
+        let (mut app, _root) = sample();
+        let (other, home, _other_root) = with_records(&[(2, "9\t\n")]);
+        app.records = other.records;
+
+        press(&mut app, &[KeyCode::Char('[')]);
+        assert_eq!(message(&app), ONLY_HOME);
+        assert!(app.past.is_none());
+
+        fs::remove_dir_all(home.join("records")).unwrap();
+        fs::write(home.join("records"), "in the way").unwrap();
+        press(&mut app, &[KeyCode::Char('[')]);
+        assert!(message(&app).starts_with("Cannot read the records: "));
     }
 
     #[test]

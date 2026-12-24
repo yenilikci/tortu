@@ -123,6 +123,16 @@ impl Canvas {
         }
     }
 
+    /// Gives everything the brown tones of an old photograph.
+    pub(crate) fn fade(&mut self) {
+        let glyphs = self.glyphs.iter_mut().flatten().map(|it| &mut it.color);
+        for color in self.pixels.iter_mut().map(|it| &mut it.color).chain(glyphs) {
+            let [red, green, blue] = *color;
+            let light = red * 0.35 + green * 0.5 + blue * 0.15;
+            *color = mix(*color, [light * 1.12, light * 0.94, light * 0.68], 0.86);
+        }
+    }
+
     /// Writes one character, if the position is on the canvas.
     pub(crate) fn symbol(&mut self, x: f32, y: f32, symbol: char, color: Rgb) {
         for row in cells(&(y..y + 0.01), self.rows) {

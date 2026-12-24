@@ -39,7 +39,8 @@ The aquarium is a chart of the folder:
 | `Backspace` | Go to the folder above |
 | `Space` | Put the selected entry into the basket, or take it out |
 | `T` | Look at the basket, and move it to the Trash |
-| `Esc` | Select nothing |
+| Left and right arrows, or `[` and `]` | Go to an [earlier day](#earlier-days) and back |
+| `Esc` | Select nothing, and then go back to today |
 | `L` | Switch between the aquarium and a list without motion |
 | `Q` | Quit |
 
@@ -64,6 +65,14 @@ Some things stay where they are, and tortu tells you why:
 If a `target` folder is next to a `Cargo.toml`, or a `node_modules` folder next to a `package.json`, tortu says that it can be made again.
 
 On macOS, the clean-up needs version 15 or newer. On Linux, it works for files on the same disk as the Trash of your home folder.
+
+### Earlier days
+
+![The same aquarium two weeks earlier, in the brown colors of an old photograph. The date is at the top, and some animals are smaller](docs/past.png)
+
+With a few [records](#what-made-it-grow), the left arrow takes your home folder back to the day of the record before, and the right arrow forward again. What is there on both days stays in its place and changes its size, so you see what grew. You can also open folders that no longer exist.
+
+A record has only what took 10 MB or more, so smaller things are missing. The basket is only for today.
 
 ### List
 
@@ -94,7 +103,7 @@ Since 2026-12-18: +8.3 GB
 -200.0 MB  ~/old-project
 ```
 
-This saves the size of every file and folder of 10 MB or more in your home folder, one record a day, and compares it with the record before. The report names what explains the change: it goes down into a folder as long as a few things inside make up at least 80% of its growth. What only one of the two scans could read does not count as a change.
+This saves the size and the age of every file and folder of 10 MB or more in your home folder, one record a day, and compares it with the record before. The report names what explains the change: it goes down into a folder as long as a few things inside make up at least 80% of its growth. What only one of the two scans could read does not count as a change.
 
 Start early: a change can only be shown between two records.
 
@@ -114,7 +123,7 @@ On macOS, your terminal may ask for access to some folders. tortu works without 
 
 - tortu makes no network connections.
 - Nothing in tortu deletes your files. Only the clean-up in the aquarium moves them, to the Trash, after you press `Y`. Everything else only reads them.
-- `tortu record` and `tortu summary` write only the records of tortu. They hold names and sizes of your files, stay on your computer, and only your user account can read them.
+- `tortu record` and `tortu summary` write only the records of tortu. They hold names, sizes and dates of your files, stay on your computer, and only your user account can read them.
 - The records are in `~/Library/Application Support/tortu/history` on macOS and `~/.local/share/tortu/history` on Linux (or below `$XDG_DATA_HOME`). Delete that folder to remove them.
 
 ## Development

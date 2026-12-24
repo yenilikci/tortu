@@ -72,9 +72,10 @@ fn saves_the_first_record() {
     let paths: Vec<_> = text
         .lines()
         .skip(1)
-        .map(|line| line.split_once('\t').unwrap().1)
+        .map(|line| line.split('\t').nth(1).unwrap())
         .collect();
-    assert_eq!(paths, ["", "work", "work/video"]);
+    assert_eq!(paths, ["", "work/", "work/video"]);
+    assert_eq!(text.lines().last().unwrap().split('\t').count(), 3);
 }
 
 #[test]

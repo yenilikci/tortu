@@ -5,7 +5,10 @@
 //! length the size. Turtles are folders, which carry what is inside. A fat
 //! animal grew since the last record.
 
-use std::{cell::RefCell, cmp::Reverse, f32::consts::TAU, time::SystemTime};
+use std::{
+    cell::RefCell, cmp::Reverse, collections::HashMap, f32::consts::TAU, ffi::OsString,
+    time::SystemTime,
+};
 
 use ratatui::{
     buffer::Buffer,
@@ -62,6 +65,8 @@ pub(crate) struct Swimmer {
     /// Where it looks. It follows `direction`, because a turn takes time.
     facing: f32,
     phase: f32,
+    /// The length it still has from another day, compared with the right one.
+    stretch: f32,
 }
 
 impl Swimmer {
@@ -80,7 +85,20 @@ impl Swimmer {
             direction,
             facing: direction,
             phase: part("phase") * TAU,
+            stretch: 1.0,
         }
+    }
+
+    /// Goes on where the same animal of another day was, with its length.
+    fn follow(&mut self, other: &Self) {
+        (self.x, self.y) = (other.x, other.y);
+        (self.direction, self.facing) = (other.direction, other.facing);
+        self.phase = other.phase;
+        self.stretch = other.length() / animal::length(&self.entry);
+    }
+
+    fn length(&self) -> f32 {
+        animal::length(&self.entry) * self.stretch
     }
 
     fn species(&self, now: SystemTime) -> Species {
@@ -89,7 +107,7 @@ impl Swimmer {
 
     /// How much water an animal of its kind, length and girth takes.
     fn bulk(&self, now: SystemTime) -> f32 {
-        animal::length(&self.entry).powi(2) * self.species(now).half_height() * self.girth()
+        self.length().powi(2) * self.species(now).half_height() * self.girth()
     }
 
     /// How fat it is. The more of it is new, the fatter.
@@ -161,17 +179,37 @@ pub(crate) struct Tank {
     /// The size of all entries.
     bytes: u64,
     has_growth: bool,
+    /// The animals of another day, until the same entries are here.
+    others: HashMap<OsString, Swimmer>,
+    /// Shows an earlier day, which looks like an old photograph.
+    pub(crate) is_past: bool,
     time: f32,
     scenery: RefCell<Scenery>,
 }
 
 impl Tank {
+    /// An empty tank for the same folder on another day. What is in both of them
+    /// stays in its place, and grows or shrinks to its new size.
+    pub(crate) fn on_another_day(self, is_past: bool) -> Self {
+        let swimmers = self.swimmers.into_iter();
+        Self {
+            others: swimmers.map(|it| (it.entry.name.clone(), it)).collect(),
+            is_past,
+            time: self.time,
+            ..Self::default()
+        }
+    }
+
     /// Adds entries, and how many bytes each of them grew since the last record.
     pub(crate) fn add(&mut self, entries: impl IntoIterator<Item = (Entry, u64)>) {
         for (entry, grown) in entries {
             self.bytes += entry.bytes;
             self.has_growth |= grown > 0;
-            self.swimmers.push(Swimmer::new(entry, grown));
+            let mut swimmer = Swimmer::new(entry, grown);
+            if let Some(other) = self.others.remove(&swimmer.entry.name) {
+                swimmer.follow(&other);
+            }
+            self.swimmers.push(swimmer);
         }
         // Once for all of them, because a folder can have a million entries.
         self.swimmers.sort_by_key(|it| Reverse(it.entry.bytes));
@@ -268,7 +306,7 @@ impl Tank {
             // A pufferfish shows that there is more inside.
             let is_puffed = Some(index) == selected && it.species(now) == Species::Pufferfish;
             let size = if is_puffed { size * 1.25 } else { size };
-            let length = animal::length(&it.entry) * size;
+            let length = it.length() * size;
             let length = length.max(3.0).min(columns * 0.4);
             let mut pose = Pose {
                 x: 1.0 + length / 2.0 + it.x * (columns - 2.0 - length),
@@ -302,6 +340,7 @@ impl Tank {
             if index >= count + PLANKTON && Some(index) != selected {
                 continue;
             }
+            swimmer.stretch += (1.0 - swimmer.stretch) * 0.12;
             if Some(index) == selected || swimmer.is_hooked {
                 swimmer.rest();
                 continue;
@@ -387,6 +426,9 @@ impl Tank {
                 let sides = [pose.y + high + 0.8, pose.y - high - 1.2];
                 labels.push((is_selected, (pose.x, pose.length / 2.0), sides, swimmer));
             }
+        }
+        if self.is_past {
+            canvas.fade();
         }
         canvas.show(area, buffer, colors);
 
@@ -525,6 +567,8 @@ fn share_of_water(row: f32, rows: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
     use super::*;
 
     const AREA: Rect = Rect::new(0, 1, 120, 40);
@@ -864,6 +908,52 @@ mod tests {
         assert!(girth(GB, GB / 2) > girth(GB, GB / 4));
         assert!(girth(GB, GB) < 1.8);
         assert!(girth(0, GB) < 1.8, "it cannot burst");
+    }
+
+    #[test]
+    fn an_animal_stays_in_its_place_on_another_day() {
+        let mut today = tank(&[("a.zip", 40 * GB, 5), ("b", 90_000_000, 5)]);
+        for _ in 0..50 {
+            today.swim(AREA, None, Entry::now());
+        }
+        let place = |it: &Swimmer| (it.x, it.y, it.facing, it.phase);
+        let (before, long) = (place(&today.swimmers[0]), today.swimmers[0].length());
+
+        let mut past = today.on_another_day(true);
+        past.add([
+            (Entry::example("a.zip", 20_000_000, 5), 0),
+            (Entry::example("new", 30_000_000, 5), 0),
+        ]);
+
+        let animal = &past.swimmers[1];
+        assert_eq!(place(animal), before);
+        assert!(
+            (animal.length() - long).abs() < 0.01,
+            "it shrinks from here"
+        );
+        for _ in 0..80 {
+            past.swim(AREA, Some(1), Entry::now());
+        }
+        let animal = &past.swimmers[1];
+        let right = animal::length(&animal.entry);
+        assert!(right < long && (animal.length() - right).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_past_looks_like_an_old_photograph() {
+        let mut tank = tank(&[("a.zip", GB, 5)]);
+        let colors = |tank: &Tank| {
+            let mut buffer = Buffer::empty(AREA);
+            tank.draw(AREA, &mut buffer, None, Colors::All, Entry::now());
+            // The water in the middle, without any text.
+            buffer[(60, 12)].bg
+        };
+        let is_blue = |color| matches!(color, Color::Rgb(red, _, blue) if blue > red);
+        assert!(is_blue(colors(&tank)));
+
+        tank.is_past = true;
+
+        assert!(!is_blue(colors(&tank)));
     }
 
     #[test]

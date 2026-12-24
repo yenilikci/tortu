@@ -61,13 +61,20 @@ impl<'a> Comparison<'a> {
     pub(crate) fn shrunk(&self) -> Vec<Difference<'a>> {
         causes(&self.after, &self.before)
     }
+
+    /// How much the file or folder at `path` grew, or 0 if it did not or nobody
+    /// knows.
+    pub(crate) fn growth(&self, path: &Path) -> u64 {
+        let after = self.after.get(path).copied().unwrap_or_default();
+        growth(self.before.get(path), after).unwrap_or_default()
+    }
 }
 
 /// The sizes of `record` without what the scan of `other` could not read.
 fn readable_in_both<'a>(record: &'a Record, other: &Record) -> Sizes<'a> {
     let sizes = record.sizes.iter();
     let mut sizes: Sizes<'a> = sizes
-        .map(|(path, bytes)| (path.as_path(), *bytes))
+        .map(|(path, fact)| (path.as_path(), fact.bytes))
         .collect();
     for hidden in other.unreadable.difference(&record.unreadable) {
         // Not in a record means too small to matter.
@@ -166,9 +173,7 @@ impl Baseline {
         }
         let before = self.record.inside(path);
         let after = Record::new(&self.home, slice::from_ref(entry), skipped);
-        let Comparison { before, after, .. } = Comparison::new(&before, &after);
-        let bytes = after.get(path).copied().unwrap_or_default();
-        growth(before.get(path), bytes).unwrap_or_default()
+        Comparison::new(&before, &after).growth(path)
     }
 }
 
@@ -178,13 +183,17 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::scan::{Large, SkipReason};
+    use crate::{
+        history::Fact,
+        scan::{Large, SkipReason},
+    };
 
     const MB: u64 = 1_000_000;
 
     /// A record with sizes in MB, and with paths that could not be read.
     fn record(sizes: &[(&str, u64)], unreadable: &[&str]) -> Record {
-        let sizes = sizes.iter().map(|(path, size)| (path.into(), size * MB));
+        let fact = |(path, size): &(&str, u64)| (path.into(), Fact::new(size * MB));
+        let sizes = sizes.iter().map(fact);
         Record {
             sizes: sizes.collect(),
             unreadable: unreadable.iter().map(PathBuf::from).collect(),
@@ -293,7 +302,7 @@ mod tests {
         let grown = |folder: &str, name: &str, sizes: &[(&str, u64)], skipped: &[Skipped]| {
             let large = |(path, size): &(&str, u64)| Large {
                 path: home.join(path),
-                bytes: size * MB,
+                ..Large::example("", size * MB)
             };
             let entry = Entry {
                 large: sizes.iter().map(large).collect(),

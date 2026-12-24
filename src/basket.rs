@@ -6,12 +6,12 @@
 
 use std::{
     cmp::Reverse,
-    env, fs, io,
+    env, io,
     path::{Path, PathBuf},
 };
 
 use crate::{
-    format,
+    format, history,
     scan::{self, Entry},
     trash::Trash,
 };
@@ -87,9 +87,7 @@ impl Basket {
 
     /// An empty basket for the user who runs this program.
     pub(crate) fn find() -> Self {
-        // Without a home folder, the Trash is nowhere, so nothing can move.
-        let home = env::home_dir().and_then(|home| fs::canonicalize(home).ok());
-        let home = home.unwrap_or("/".into());
+        let home = history::home();
         let xdg = env::var_os("XDG_DATA_HOME");
         let trash = Trash::new(&home, xdg, cfg!(target_os = "macos"));
         Self::new(home, trash)
@@ -217,7 +215,7 @@ pub(crate) fn bytes(items: &[Item]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     use tempfile::{TempDir, tempdir};
 

@@ -18,6 +18,7 @@ mod format;
 mod growth;
 mod history;
 mod noise;
+mod past;
 mod report;
 mod review;
 mod scan;

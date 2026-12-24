@@ -103,7 +103,24 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Large {
     pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
     pub(crate) bytes: u64,
+    /// As in [`Entry`].
+    pub(crate) modified: Option<SystemTime>,
+}
+
+#[cfg(test)]
+impl Large {
+    /// A file or folder of an unknown age. A slash at the end of the path makes
+    /// it a folder.
+    pub(crate) fn example(path: &str, bytes: u64) -> Self {
+        Self {
+            path: path.trim_end_matches('/').into(),
+            is_dir: path.ends_with('/'),
+            bytes,
+            modified: None,
+        }
+    }
 }
 
 /// Something the scan left out of the sizes.
@@ -201,6 +218,22 @@ struct Folder {
     /// Index of the folder that contains this one.
     parent: usize,
     bytes: u64,
+    /// The date of the folder itself.
+    modified: Option<SystemTime>,
+    /// The newest date of a file inside.
+    newest: Option<SystemTime>,
+}
+
+impl Folder {
+    /// Adds a file inside, or everything in a folder inside.
+    fn add(&mut self, bytes: u64, newest: Option<SystemTime>) {
+        self.bytes += bytes;
+        self.newest = self.newest.max(newest);
+    }
+
+    fn modified(&self) -> Option<SystemTime> {
+        self.newest.or(self.modified)
+    }
 }
 
 impl Scanner {
@@ -230,7 +263,6 @@ impl Scanner {
         let name = path.file_name().unwrap_or_default().to_os_string();
         let mut stamp = Stamp::new(metadata);
         let left_out = self.left_out;
-        let mut newest = None;
         let mut large = Vec::new();
         // The entry itself, then every folder below it. A list instead of
         // recursion: deep folders must not overflow the stack.
@@ -238,6 +270,8 @@ impl Scanner {
             path,
             parent: 0,
             bytes: self.allocated(metadata),
+            modified: metadata.modified().ok(),
+            newest: None,
         }];
         let mut index = 0;
         while is_dir && index < folders.len() {
@@ -252,18 +286,25 @@ impl Scanner {
                             continue;
                         };
                         let (path, bytes) = (item.path(), self.allocated(&metadata));
+                        let modified = metadata.modified().ok();
                         stamp.add(&metadata);
                         if metadata.is_dir() {
                             folders.push(Folder {
                                 path,
                                 parent: index,
                                 bytes,
+                                modified,
+                                newest: None,
                             });
                         } else {
-                            folders[index].bytes += bytes;
-                            newest = newest.max(metadata.modified().ok());
+                            folders[index].add(bytes, modified);
                             if bytes >= LARGE_BYTES {
-                                large.push(Large { path, bytes });
+                                large.push(Large {
+                                    path,
+                                    is_dir: false,
+                                    bytes,
+                                    modified,
+                                });
                             }
                         }
                     }
@@ -275,18 +316,29 @@ impl Scanner {
         // Every folder comes after its parent, so going backwards adds up all
         // levels.
         for index in (1..folders.len()).rev() {
-            let Folder { parent, bytes, .. } = folders[index];
-            folders[parent].bytes += bytes;
+            let Folder {
+                parent,
+                bytes,
+                newest,
+                ..
+            } = folders[index];
+            folders[parent].add(bytes, newest);
         }
-        let bytes = folders[0].bytes;
+        let (bytes, modified) = (folders[0].bytes, folders[0].modified());
         let folders = folders.into_iter().filter(|it| it.bytes >= LARGE_BYTES);
-        large.extend(folders.map(|Folder { path, bytes, .. }| Large { path, bytes }));
+        large.extend(folders.enumerate().map(|(index, folder)| Large {
+            modified: folder.modified(),
+            path: folder.path,
+            // The first one is the entry itself.
+            is_dir: is_dir || index > 0,
+            bytes: folder.bytes,
+        }));
         stamp.left_out = self.left_out - left_out;
         Ok(Entry {
             name,
             is_dir,
             bytes,
-            modified: newest.or_else(|| metadata.modified().ok()),
+            modified,
             large,
             stamp,
         })
@@ -423,10 +475,18 @@ mod tests {
 
         let mut large: Vec<_> = entries.into_iter().flat_map(|entry| entry.large).collect();
         large.sort();
-        let paths: Vec<_> = large.iter().map(|item| item.path.clone()).collect();
+        let paths: Vec<_> = large
+            .iter()
+            .map(|item| (item.path.clone(), item.is_dir))
+            .collect();
         assert_eq!(
             paths,
-            ["disk.img", "work", "work/old", "work/old/video"].map(at)
+            [
+                (at("disk.img"), false),
+                (at("work"), true),
+                (at("work/old"), true),
+                (at("work/old/video"), false)
+            ]
         );
         for (item, mib) in large.iter().zip([11, 13, 13, 12]) {
             assert_about(item.bytes, mib * MIB);
@@ -479,14 +539,22 @@ mod tests {
         fs::create_dir_all(root.path().join("folder/sub")).unwrap();
         let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
         for (name, seconds) in [("folder/old", 1_000_000), ("folder/sub/new", 2_000_000)] {
-            let file = File::create(root.path().join(name)).unwrap();
+            let path = root.path().join(name);
+            fill(&path, 10 * MIB);
             let date = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            let file = File::options().write(true).open(path).unwrap();
             file.set_modified(date).unwrap();
         }
 
         let (entries, _) = scan(root.path());
 
         assert_eq!(entries[0].modified, Some(newest));
+        let old = entries[0]
+            .large
+            .iter()
+            .filter(|it| it.modified != Some(newest));
+        let old: Vec<_> = old.map(|it| it.path.clone()).collect();
+        assert_eq!(old, [root.path().join("folder/old")]);
     }
 
     #[test]

@@ -41,10 +41,12 @@ fn swims_until_the_user_quits_and_leaves_the_terminal_clean() {
     let mut keys = child.stdin.take().unwrap();
     let mut screen = child.stdout.take().unwrap();
 
-    // The name appears when the scan is done. Then the animals swim a little.
+    // The name appears when the scan is done. Then the animals swim a little,
+    // the aquarium shows an earlier day, and the user quits.
+    let mut steps = [("fish.txt", "\t["), ("2020-01-01, ", "q")].into_iter();
+    let mut next = steps.next();
     let mut shown = Vec::new();
     let mut part = [0; 4096];
-    let mut has_quit = false;
     loop {
         let count = screen.read(&mut part).unwrap_or(0);
         if count == 0 {
@@ -52,9 +54,12 @@ fn swims_until_the_user_quits_and_leaves_the_terminal_clean() {
         }
         shown.extend_from_slice(&part[..count]);
         let text = String::from_utf8_lossy(&shown);
-        if !has_quit && text.contains("fish.txt") && shown.len() > 200_000 {
-            keys.write_all(b"\tq").unwrap();
-            has_quit = true;
+        if let Some((sign, answer)) = next
+            && text.contains(sign)
+            && shown.len() > 200_000
+        {
+            keys.write_all(answer.as_bytes()).unwrap();
+            next = steps.next();
         }
     }
 

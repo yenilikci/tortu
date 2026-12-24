@@ -2,37 +2,65 @@
 //! tell what grew.
 //!
 //! A record is a text file. The first line names the format, and every other
-//! line holds a size in bytes, a tab and a path relative to the home folder.
-//! The empty path is the total, and `-` marks what could not be read.
+//! line holds a size in bytes, a path relative to the home folder and the time
+//! of the newest change, with tabs between them. A folder has a slash after its
+//! path. The empty path is the total, and `-` marks what could not be read.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, DirBuilder, File},
     io::{self, Write as _},
+    ops::Bound,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::DirBuilderExt,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use jiff::civil::Date;
 use tempfile::NamedTempFile;
 
-use crate::scan::{Entry, SkipReason, Skipped};
+use crate::scan::{Entry, Large, SkipReason, Skipped};
 
-const HEADER: &str = "tortu-history 1";
+const HEADER: &str = "tortu-history 2";
+/// Has no times, and does not mark folders.
+const FIRST_HEADER: &str = "tortu-history 1";
 /// After this time a background scan must have failed, so another may start.
 const LONGEST_SCAN: Duration = Duration::from_secs(60 * 60);
+
+/// What a record knows about a file or folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Fact {
+    pub(crate) bytes: u64,
+    is_dir: bool,
+    /// The newest change, in seconds after the start of 1970.
+    modified: Option<u64>,
+}
+
+impl Fact {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn modified(&self) -> Option<SystemTime> {
+        let time = Duration::from_secs(self.modified?);
+        SystemTime::UNIX_EPOCH.checked_add(time)
+    }
+}
 
 /// The sizes of one day.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Record {
-    /// Bytes of each large file and folder. The empty path is the total.
-    pub(crate) sizes: BTreeMap<PathBuf, u64>,
+    /// Each large file and folder. The empty path is the total.
+    pub(crate) sizes: BTreeMap<PathBuf, Fact>,
     /// What could not be read, and so is missing from the sizes.
     pub(crate) unreadable: BTreeSet<PathBuf>,
 }
@@ -43,10 +71,15 @@ impl Record {
         let relative = |path: &Path| path.strip_prefix(home).unwrap_or(path).to_path_buf();
         let total = entries.iter().map(|entry| entry.bytes).sum();
         let large = entries.iter().flat_map(|entry| &entry.large);
+        let fact = |item: &Large| Fact {
+            bytes: item.bytes,
+            is_dir: item.is_dir,
+            modified: item.modified.map(seconds),
+        };
         Self {
             sizes: large
-                .map(|item| (relative(&item.path), item.bytes))
-                .chain([(PathBuf::new(), total)])
+                .map(|item| (relative(&item.path), fact(item)))
+                .chain([(PathBuf::new(), Fact::new(total))])
                 .collect(),
             unreadable: skipped
                 .iter()
@@ -63,7 +96,7 @@ impl Record {
         Self {
             sizes: sizes
                 .take_while(|(it, _)| it.starts_with(path))
-                .map(|(it, bytes)| (it.clone(), *bytes))
+                .map(|(it, fact)| (it.clone(), *fact))
                 .collect(),
             unreadable: unreadable
                 .take_while(|it| it.starts_with(path))
@@ -73,14 +106,29 @@ impl Record {
     }
 
     pub(crate) fn total(&self) -> u64 {
-        self.sizes.get(Path::new("")).copied().unwrap_or_default()
+        let total = self.sizes.get(Path::new(""));
+        total.map(|it| it.bytes).unwrap_or_default()
+    }
+
+    /// Whether `path` is a folder. The first version of the format tells it
+    /// only through what is inside.
+    pub(crate) fn is_dir(&self, path: &Path) -> bool {
+        let after = (Bound::Excluded(path), Bound::Unbounded);
+        let mut after = self.sizes.range::<Path, _>(after);
+        self.sizes.get(path).is_some_and(|it| it.is_dir)
+            || after.next().is_some_and(|(it, _)| it.starts_with(path))
     }
 
     fn to_text(&self) -> String {
         let mut text = format!("{HEADER}\n");
-        for (path, bytes) in &self.sizes {
+        for (path, fact) in &self.sizes {
+            let slash = if fact.is_dir { "/" } else { "" };
             // Writing to a string cannot fail.
-            let _ = writeln!(text, "{bytes}\t{}", encode(path));
+            let _ = write!(text, "{}\t{}{slash}", fact.bytes, encode(path));
+            if let Some(modified) = fact.modified {
+                let _ = write!(text, "\t{modified}");
+            }
+            text.push('\n');
         }
         for path in &self.unreadable {
             let _ = writeln!(text, "-\t{}", encode(path));
@@ -92,7 +140,7 @@ impl Record {
     /// line that is wrong.
     fn from_text(text: &str) -> Result<Self, usize> {
         let mut lines = text.lines().zip(1_usize..);
-        if lines.next() != Some((HEADER, 1)) {
+        if !matches!(lines.next(), Some((HEADER | FIRST_HEADER, _))) {
             return Err(1);
         }
         let mut record = Self::default();
@@ -103,31 +151,49 @@ impl Record {
     }
 
     fn add_line(&mut self, line: &str) -> Option<()> {
-        let (size, path) = line.split_once('\t')?;
-        let path = decode(path)?;
+        let mut parts = line.split('\t');
+        let (size, path) = (parts.next()?, parts.next()?);
+        let modified = parts.next().map(str::parse).transpose().ok()?;
+        let name = path.strip_suffix('/');
+        let place = decode(name.unwrap_or(path))?;
         if size == "-" {
-            self.unreadable.insert(path);
+            self.unreadable.insert(place);
         } else {
-            self.sizes.insert(path, size.parse().ok()?);
+            let fact = Fact {
+                bytes: size.parse().ok()?,
+                is_dir: name.is_some(),
+                modified,
+            };
+            self.sizes.insert(place, fact);
         }
         Some(())
     }
 }
 
 /// The folder that holds the records.
+#[derive(Debug)]
 pub(crate) struct History {
     pub(crate) folder: PathBuf,
 }
 
-/// The newest usable record of some days.
+/// The first usable record of some days.
 #[derive(Debug, Default)]
-pub(crate) struct Newest {
+pub(crate) struct Found {
     pub(crate) record: Option<(Date, Record)>,
-    /// Newer records that could not be used, and why.
+    /// Records that came before it and could not be used, and why.
     pub(crate) damaged: Vec<(PathBuf, io::Error)>,
 }
 
 impl History {
+    /// The records of the user with this home folder.
+    pub(crate) fn of(home: &Path) -> Self {
+        let xdg = env::var_os("XDG_DATA_HOME");
+        let folder = data_folder(home, xdg, cfg!(target_os = "macos"));
+        Self {
+            folder: folder.join("tortu/history"),
+        }
+    }
+
     /// Saves the record of `date`, and replaces an earlier one of that day.
     ///
     /// # Errors
@@ -141,7 +207,7 @@ impl History {
         let mut file = NamedTempFile::new_in(&self.folder)?;
         file.write_all(record.to_text().as_bytes())?;
         file.as_file().sync_all()?;
-        file.persist(self.folder.join(format!("{date}.tsv")))?;
+        file.persist(self.file(date))?;
         // This scan is done, whoever started it. Without a mark, there is
         // nothing to remove.
         let _ = fs::remove_file(self.mark());
@@ -184,28 +250,60 @@ impl History {
     /// # Errors
     ///
     /// Returns an error if the folder cannot be listed.
-    pub(crate) fn newest(&self, is_wanted: impl Fn(&Date) -> bool) -> io::Result<Newest> {
+    pub(crate) fn newest(&self, is_wanted: impl Fn(&Date) -> bool) -> io::Result<Found> {
+        let days = self.days()?.into_iter().rev();
+        Ok(self.first(days.filter(is_wanted)))
+    }
+
+    /// Finds the oldest record, in the same way as [`Self::newest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder cannot be listed.
+    pub(crate) fn oldest(&self, is_wanted: impl Fn(&Date) -> bool) -> io::Result<Found> {
+        let days = self.days()?.into_iter();
+        Ok(self.first(days.filter(is_wanted)))
+    }
+
+    /// The days that have a record.
+    fn days(&self) -> io::Result<BTreeSet<Date>> {
         let mut days = BTreeSet::new();
         let files = match fs::read_dir(&self.folder) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Newest::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(days),
             files => files?,
         };
         for file in files {
-            days.extend(day_of(&file?.file_name()).filter(&is_wanted));
+            days.extend(day_of(&file?.file_name()));
         }
-        let mut newest = Newest::default();
-        for day in days.into_iter().rev() {
-            let path = self.folder.join(format!("{day}.tsv"));
+        Ok(days)
+    }
+
+    fn file(&self, day: Date) -> PathBuf {
+        self.folder.join(format!("{day}.tsv"))
+    }
+
+    /// Reads the records until one is usable.
+    fn first(&self, days: impl Iterator<Item = Date>) -> Found {
+        let mut found = Found::default();
+        for day in days {
+            let path = self.file(day);
             match read(&path) {
                 Ok(record) => {
-                    newest.record = Some((day, record));
+                    found.record = Some((day, record));
                     break;
                 }
-                Err(error) => newest.damaged.push((path, error)),
+                Err(error) => found.damaged.push((path, error)),
             }
         }
-        Ok(newest)
+        found
     }
+}
+
+/// The home folder without symbolic links. If there is none, this is `/`, where
+/// a user has no records and no Trash.
+pub(crate) fn home() -> PathBuf {
+    let home = env::home_dir().and_then(|home| fs::canonicalize(home).ok());
+    home.unwrap_or("/".into())
 }
 
 /// Where this system keeps the data of programs. `xdg` is `XDG_DATA_HOME`,
@@ -218,9 +316,19 @@ pub(crate) fn data_folder(home: &Path, xdg: Option<OsString>, is_macos: bool) ->
     }
 }
 
+/// Seconds after the start of 1970, or 0 for an earlier time.
+fn seconds(time: SystemTime) -> u64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.unwrap_or_default().as_secs()
+}
+
 /// The day in a file name like `2026-12-24.tsv`, or nothing for other files.
 fn day_of(name: &OsStr) -> Option<Date> {
-    name.to_str()?.strip_suffix(".tsv")?.parse().ok()
+    let name = name.to_str()?.strip_suffix(".tsv")?;
+    // Other ways to write the same day are not from this program.
+    name.parse()
+        .ok()
+        .filter(|day: &Date| day.to_string() == name)
 }
 
 fn read(path: &Path) -> io::Result<Record> {
@@ -269,11 +377,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::scan::{Large, Stamp};
+    use crate::scan::Stamp;
 
     fn record(total: u64) -> Record {
         Record {
-            sizes: [(PathBuf::new(), total)].into(),
+            sizes: [(PathBuf::new(), Fact::new(total))].into(),
             unreadable: BTreeSet::new(),
         }
     }
@@ -286,9 +394,9 @@ mod tests {
 
     #[test]
     fn a_record_holds_paths_below_home_and_the_total() {
-        let large = |path: &str, bytes| Large {
-            path: path.into(),
-            bytes,
+        let disk = Large {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(7500)),
+            ..Large::example("/home/work/disk", 20)
         };
         let entries = vec![
             Entry {
@@ -296,7 +404,7 @@ mod tests {
                 is_dir: true,
                 bytes: 30,
                 modified: None,
-                large: vec![large("/home/work", 30), large("/home/work/disk", 20)],
+                large: vec![Large::example("/home/work/", 30), disk],
                 stamp: Stamp::default(),
             },
             Entry {
@@ -321,13 +429,32 @@ mod tests {
         let record = Record::new(Path::new("/home"), &entries, &skipped);
 
         assert_eq!(record.total(), 35);
-        assert_eq!(
-            record.sizes,
-            [("", 35), ("work", 30), ("work/disk", 20)]
-                .map(|(path, bytes)| (path.into(), bytes))
-                .into()
-        );
         assert_eq!(record.unreadable, ["locked".into()].into());
+        let text = record.to_text();
+        let lines: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            ["35\t", "30\twork/", "20\twork/disk\t7", "-\tlocked"]
+        );
+        let modified = record.sizes[Path::new("work/disk")].modified();
+        assert_eq!(
+            modified,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(7))
+        );
+        assert_eq!(record.sizes[Path::new("work")].modified(), None);
+    }
+
+    #[test]
+    fn reads_the_first_version_of_the_format() {
+        let text = "tortu-history 1\n35\t\n30\twork\n9\twork-2\n20\twork/disk\n";
+        let record = Record::from_text(text).unwrap();
+
+        assert_eq!(record.total(), 35);
+        let folders = ["work", "work/disk", "work-2", "missing"];
+        let folders = folders.map(|path| record.is_dir(Path::new(path)));
+        assert_eq!(folders, [true, false, false, false]);
+        let record = Record::from_text("tortu-history 2\n30\twork/\t5\n").unwrap();
+        assert!(record.is_dir(Path::new("work")), "all in it is small");
     }
 
     #[test]
@@ -342,7 +469,7 @@ mod tests {
         ];
         let paths = names.map(|name| PathBuf::from(OsStr::from_bytes(name)));
         let record = Record {
-            sizes: paths.iter().cloned().zip(1..).collect(),
+            sizes: paths.iter().cloned().zip((1..).map(Fact::new)).collect(),
             unreadable: paths.into(),
         };
 
@@ -357,12 +484,13 @@ mod tests {
     fn names_the_first_line_that_is_wrong() {
         for (text, line) in [
             ("", 1),
-            ("tortu-history 2\n", 1),
+            ("tortu-history 3\n", 1),
             ("tortu-history 1\n5\ta\nno tab\n", 3),
             ("tortu-history 1\nmany\ta\n", 2),
             ("tortu-history 1\n5\ta%4\n", 2),
             ("tortu-history 1\n5\ta%zz\n", 2),
             ("tortu-history 1\n5\ta%1é\n", 2),
+            ("tortu-history 2\n5\ta\t1\n5\ta\tlater\n", 3),
         ] {
             assert_eq!(Record::from_text(text), Err(line), "{text}");
         }
@@ -397,7 +525,7 @@ mod tests {
         history.save(date(2026, 12, 24), &record(1)).unwrap();
         assert!(history.claim_scan().unwrap(), "the first one is done");
 
-        let hours_ago = std::time::SystemTime::now() - LONGEST_SCAN * 2;
+        let hours_ago = SystemTime::now() - LONGEST_SCAN * 2;
         let mark = File::options().write(true).open(history.mark()).unwrap();
         mark.set_modified(hours_ago).unwrap();
         assert!(history.claim_scan().unwrap(), "the second one failed");
