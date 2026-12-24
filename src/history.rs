@@ -39,19 +39,35 @@ pub(crate) struct Record {
 
 impl Record {
     /// Makes a record from a scan of `home`.
-    pub(crate) fn new(home: &Path, entries: Vec<Entry>, skipped: Vec<Skipped>) -> Self {
-        let relative = |path: PathBuf| path.strip_prefix(home).unwrap_or(&path).to_path_buf();
+    pub(crate) fn new(home: &Path, entries: &[Entry], skipped: &[Skipped]) -> Self {
+        let relative = |path: &Path| path.strip_prefix(home).unwrap_or(path).to_path_buf();
         let total = entries.iter().map(|entry| entry.bytes).sum();
-        let large = entries.into_iter().flat_map(|entry| entry.large);
+        let large = entries.iter().flat_map(|entry| &entry.large);
         Self {
             sizes: large
-                .map(|item| (relative(item.path), item.bytes))
+                .map(|item| (relative(&item.path), item.bytes))
                 .chain([(PathBuf::new(), total)])
                 .collect(),
             unreadable: skipped
-                .into_iter()
+                .iter()
                 .filter(|item| matches!(item.reason, SkipReason::Unreadable(_)))
-                .map(|item| relative(item.path))
+                .map(|item| relative(&item.path))
+                .collect(),
+        }
+    }
+
+    /// The part of the record at `path` and below it.
+    pub(crate) fn inside(&self, path: &Path) -> Self {
+        let sizes = self.sizes.range(path.to_path_buf()..);
+        let unreadable = self.unreadable.range(path.to_path_buf()..);
+        Self {
+            sizes: sizes
+                .take_while(|(it, _)| it.starts_with(path))
+                .map(|(it, bytes)| (it.clone(), *bytes))
+                .collect(),
+            unreadable: unreadable
+                .take_while(|it| it.starts_with(path))
+                .cloned()
                 .collect(),
         }
     }
@@ -301,7 +317,7 @@ mod tests {
             reason,
         });
 
-        let record = Record::new(Path::new("/home"), entries, skipped.into());
+        let record = Record::new(Path::new("/home"), &entries, &skipped);
 
         assert_eq!(record.total(), 35);
         assert_eq!(

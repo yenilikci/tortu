@@ -3,7 +3,7 @@
 use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -11,16 +11,9 @@ use std::{
 
 use tempfile::{TempDir, tempdir};
 
-/// The first folder below home on the way to the records, and the rest.
-const DATA: (&str, &str) = if cfg!(target_os = "macos") {
-    ("Library", "Application Support/tortu/history")
-} else {
-    (".local", "share/tortu/history")
-};
+mod common;
 
-fn records(home: &Path) -> PathBuf {
-    home.join(DATA.0).join(DATA.1)
-}
+use common::{DATA, records};
 
 /// The exit status, and the text on standard output and standard error.
 fn record(home: &Path) -> (bool, String, String) {

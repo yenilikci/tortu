@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc::TryRecvError,
     time::{Duration, Instant, SystemTime},
 };
@@ -17,7 +18,9 @@ use ratatui::{
 
 use crate::{
     format,
-    scan::{self, Entry, Scan},
+    growth::Baseline,
+    report,
+    scan::{self, Entry, Scan, Skipped},
     tank::{self, Tank},
     theme::Colors,
     ui,
@@ -32,7 +35,7 @@ const TICK: Duration = Duration::from_millis(60);
 ///
 /// Returns an error if the folder cannot be read or there is no terminal.
 pub(crate) fn run(folder: &Path) -> io::Result<()> {
-    let app = App::open(folder)?;
+    let app = App::open(folder, report::baseline().map(Rc::new))?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let hint = "the aquarium needs a terminal; `tortu scan` works without one";
         return Err(io::Error::other(hint));
@@ -49,8 +52,10 @@ pub(crate) struct App {
     pub(crate) is_scanning: bool,
     pub(crate) tank: Tank,
     pub(crate) colors: Colors,
-    /// How many files and folders the scan left out.
-    pub(crate) skipped: usize,
+    /// What the scan left out.
+    pub(crate) skipped: Vec<Skipped>,
+    /// What to compare the sizes with, if there is a record.
+    pub(crate) baseline: Option<Rc<Baseline>>,
     /// A name and not a position, because the scan keeps adding entries.
     pub(crate) selected: Option<OsString>,
     pub(crate) shows_list: bool,
@@ -59,16 +64,17 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn open(folder: &Path) -> io::Result<Self> {
+    pub(crate) fn open(folder: &Path, baseline: Option<Rc<Baseline>>) -> io::Result<Self> {
         // The full path, so that every folder but the root has a parent.
         let folder = fs::canonicalize(folder)?;
         Ok(Self {
             scan: scan::start(&folder)?,
+            baseline,
             folder,
             is_scanning: true,
             tank: Tank::default(),
             colors: Colors::detect(env::var_os("NO_COLOR"), env::var_os("COLORTERM")),
-            skipped: 0,
+            skipped: Vec::new(),
             selected: None,
             shows_list: false,
             message: None,
@@ -100,8 +106,14 @@ impl App {
     fn receive(&mut self) {
         while self.is_scanning {
             match self.scan.events.try_recv() {
-                Ok(scan::Event::Entry(entry)) => self.tank.add(entry),
-                Ok(scan::Event::Skipped(_)) => self.skipped += 1,
+                Ok(scan::Event::Entry(entry)) => {
+                    // What the scan left out inside the entry came before it.
+                    let folder = &self.folder;
+                    let baseline = self.baseline.as_ref().filter(|it| it.has_disk_of(folder));
+                    let grown = baseline.map(|it| it.growth(folder, &entry, &self.skipped));
+                    self.tank.add(entry, grown.unwrap_or_default());
+                }
+                Ok(scan::Event::Skipped(item)) => self.skipped.push(item),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.is_scanning = false,
             }
@@ -176,7 +188,7 @@ impl App {
 
     /// Shows another folder, or a message if it cannot be read.
     fn go(&mut self, folder: &Path, selected: Option<OsString>) {
-        match Self::open(folder) {
+        match Self::open(folder, self.baseline.clone()) {
             Ok(app) => {
                 *self = Self {
                     selected,
@@ -199,6 +211,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
+    use crate::history::Record;
 
     /// Opens a folder with `large/inside` and `small`, and waits for the scan.
     fn sample() -> (App, TempDir) {
@@ -206,7 +219,7 @@ mod tests {
         fs::create_dir(root.path().join("large")).unwrap();
         fs::write(root.path().join("large/inside"), vec![7; 500_000]).unwrap();
         fs::write(root.path().join("small"), "7").unwrap();
-        let mut app = App::open(root.path()).unwrap();
+        let mut app = App::open(root.path(), None).unwrap();
         wait(&mut app);
         (app, root)
     }
@@ -248,7 +261,7 @@ mod tests {
     #[test]
     fn tab_does_nothing_in_an_empty_folder() {
         let root = tempdir().unwrap();
-        let mut app = App::open(root.path()).unwrap();
+        let mut app = App::open(root.path(), None).unwrap();
         wait(&mut app);
 
         press(&mut app, &[KeyCode::Tab, KeyCode::BackTab, KeyCode::Enter]);
@@ -302,11 +315,30 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-        let mut app = App::open(root.path()).unwrap();
+        let mut app = App::open(root.path(), None).unwrap();
         wait(&mut app);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(app.skipped, 1);
+        assert_eq!(app.skipped.len(), 1);
+    }
+
+    #[test]
+    fn compares_with_the_record_in_every_folder() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("large")).unwrap();
+        fs::write(root.path().join("large/inside"), vec![7; 21_000_000]).unwrap();
+        let day = jiff::civil::date(2026, 12, 24);
+        let baseline = Baseline::new(root.path(), day, Record::default()).unwrap();
+        let mut app = App::open(root.path(), Some(Rc::new(baseline))).unwrap();
+        wait(&mut app);
+        assert!(app.tank.has_growth());
+
+        press(&mut app, &[KeyCode::Tab, KeyCode::Enter]);
+        wait(&mut app);
+
+        let grown: Vec<_> = app.tank.swimmers().iter().map(|it| it.grown).collect();
+        assert_eq!(grown.len(), 1);
+        assert!(grown[0] >= 21_000_000, "{grown:?}");
     }
 
     #[test]

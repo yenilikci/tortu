@@ -2,9 +2,10 @@
 //!
 //! The picture is a chart. Depth is age, so what nobody changed for long is at
 //! the bottom. The kind of an animal tells the kind of the file, and its
-//! length the size. Turtles are folders, which carry what is inside.
+//! length the size. Turtles are folders, which carry what is inside. A fat
+//! animal grew since the last record.
 
-use std::{f32::consts::TAU, time::SystemTime};
+use std::{cmp::Reverse, f32::consts::TAU, time::SystemTime};
 
 use ratatui::{
     buffer::Buffer,
@@ -26,6 +27,8 @@ use crate::{
 /// How many of the largest entries are animals. The rest is plankton, which
 /// turns into an animal while it is selected.
 pub(crate) const ANIMALS: usize = 40;
+/// How many of the animals that grew most have a name, also if they are small.
+const GROWN: usize = 5;
 /// The longest name next to an animal.
 const NAME_WIDTH: usize = 26;
 /// The most plankton to draw, so it does not hide the animals.
@@ -43,6 +46,8 @@ type Lines = [f32; 5];
 #[derive(Debug)]
 pub(crate) struct Swimmer {
     pub(crate) entry: Entry,
+    /// How many bytes the entry grew since the last record.
+    pub(crate) grown: u64,
     seed: u64,
     /// 0 at the left wall and 1 at the right one.
     x: f32,
@@ -56,13 +61,14 @@ pub(crate) struct Swimmer {
 }
 
 impl Swimmer {
-    fn new(entry: Entry) -> Self {
+    fn new(entry: Entry, grown: u64) -> Self {
         // The name decides the start, so a file is always in a similar place.
         let seed = hash(&entry.name);
         let part = |name| share(hash(&(seed, name)));
         let direction = if part("direction") < 0.5 { -1.0 } else { 1.0 };
         Self {
             entry,
+            grown,
             seed,
             x: part("x"),
             y: part("y"),
@@ -76,9 +82,18 @@ impl Swimmer {
         species(&self.entry, now)
     }
 
-    /// How much water an animal of its kind and length takes.
+    /// How much water an animal of its kind, length and girth takes.
     fn bulk(&self, now: SystemTime) -> f32 {
-        animal::length(&self.entry).powi(2) * self.species(now).half_height()
+        animal::length(&self.entry).powi(2) * self.species(now).half_height() * self.girth()
+    }
+
+    /// How fat it is. The more of it is new, the fatter.
+    fn girth(&self) -> f32 {
+        if self.grown == 0 {
+            return 1.0;
+        }
+        let percent = self.grown.saturating_mul(100) / self.entry.bytes.max(1);
+        1.25 + f32::from(u8::try_from(percent).unwrap_or(100)) / 200.0
     }
 
     /// The row of its middle, which has to have this much room over and under
@@ -142,15 +157,40 @@ pub(crate) struct Tank {
 }
 
 impl Tank {
-    pub(crate) fn add(&mut self, entry: Entry) {
+    /// `grown` is how many bytes the entry grew since the last record.
+    pub(crate) fn add(&mut self, entry: Entry, grown: u64) {
         let bytes = entry.bytes;
         let place = self.swimmers.partition_point(|it| it.entry.bytes >= bytes);
-        self.swimmers.insert(place, Swimmer::new(entry));
+        self.swimmers.insert(place, Swimmer::new(entry, grown));
+    }
+
+    /// The entries and how they swim, largest first.
+    pub(crate) fn swimmers(&self) -> &[Swimmer] {
+        &self.swimmers
     }
 
     /// The entries, largest first.
     pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
         self.swimmers.iter().map(|swimmer| &swimmer.entry)
+    }
+
+    /// Whether an entry grew since the last record.
+    pub(crate) fn has_growth(&self) -> bool {
+        self.swimmers.iter().any(|it| it.grown > 0)
+    }
+
+    /// The animals that grew most, as indexes.
+    fn most_grown(&self) -> Vec<usize> {
+        let grown = self.animals(None).filter(|(_, it)| it.grown > 0);
+        let mut grown: Vec<_> = grown
+            .map(|(index, it)| (Reverse(it.grown), index))
+            .collect();
+        grown.sort_unstable();
+        grown
+            .into_iter()
+            .take(GROWN)
+            .map(|(_, index)| index)
+            .collect()
     }
 
     /// The entries that are animals, each with its index: the largest ones,
@@ -197,17 +237,20 @@ impl Tank {
             let size = if is_puffed { size * 1.25 } else { size };
             let length = animal::length(&it.entry) * size;
             let length = length.max(3.0).min(columns * 0.4);
-            let high = length * it.species(now).half_height() / 2.0;
-            // With a row for the name, which is easy to match when it is under
-            // the animal.
-            let y = it.row((high, high + 1.0), &lines, now);
-            poses.push(Pose {
+            let mut pose = Pose {
                 x: 1.0 + length / 2.0 + it.x * (columns - 2.0 - length),
-                y: y.min(floor + 0.5 - high).max(SURFACE + 0.4 + high),
+                y: 0.0,
                 length,
                 facing: it.facing,
                 phase: it.phase,
-            });
+                girth: it.girth(),
+            };
+            let high = pose.high(it.species(now));
+            // With a row for the name, which is easy to match when it is under
+            // the animal.
+            let y = it.row((high, high + 1.0), &lines, now);
+            pose.y = y.min(floor + 0.5 - high).max(SURFACE + 0.4 + high);
+            poses.push(pose);
         }
         poses
     }
@@ -230,17 +273,16 @@ impl Tank {
                 let Some(pose) = poses.get(index) else { break };
                 let (across, down) = (pose.x - other.x, pose.y - other.y);
                 let wide = f32::midpoint(pose.length, other.length);
-                let high =
-                    pose.length * species[index].half_height() + other.length * kind.half_height();
+                let high = pose.high(species[index]) + other.high(*kind);
                 let near = 1.0 - across.abs() / wide;
-                if near > 0.0 && down.abs() < high / 2.0 + 0.5 {
+                if near > 0.0 && down.abs() < high + 0.5 {
                     swimmer.avoid((across, down), near + 0.3);
                 }
                 let is_food = swimmer.entry.bytes < animal::GIGABYTE && !swimmer.entry.is_dir;
                 if *kind == Species::Shark
                     && is_food
                     && across.abs() < wide + 4.0
-                    && down.abs() < high / 2.0 + 2.0
+                    && down.abs() < high + 2.0
                 {
                     danger = Some(-across.signum());
                 }
@@ -276,6 +318,7 @@ impl Tank {
             .animals(selected)
             .zip(&poses)
             .partition(|((index, _), _)| Some(*index) == selected);
+        let grown = self.most_grown();
         let mut labels = Vec::new();
         for ((index, swimmer), pose) in back.into_iter().rev().chain(front) {
             let is_selected = Some(index) == selected;
@@ -291,15 +334,10 @@ impl Tank {
             animal::draw(&mut canvas, species, pose, |color| mix(color, water, blur));
             // A larger window has room for more names.
             let names = usize::from(area.width) * usize::from(area.height) / 700;
-            if index < names.clamp(3, 10) || is_selected {
-                let high = pose.length * species.half_height() / 2.0;
+            if index < names.clamp(3, 10) || grown.contains(&index) || is_selected {
+                let high = pose.high(species);
                 let sides = [pose.y + high + 0.8, pose.y - high - 1.2];
-                labels.push((
-                    is_selected,
-                    (pose.x, pose.length / 2.0),
-                    sides,
-                    &swimmer.entry,
-                ));
+                labels.push((is_selected, (pose.x, pose.length / 2.0), sides, swimmer));
             }
         }
         canvas.show(area, buffer, colors);
@@ -307,14 +345,18 @@ impl Tank {
         for (name, line) in DEPTHS.iter().zip(lines) {
             buffer.set_string(area.x, area.y + whole(line), name, colors.quiet());
         }
+        // The selected animal and what grew get the best places, then the
+        // largest.
+        labels.reverse();
+        labels.sort_by_key(|(is_selected, .., swimmer)| (!is_selected, swimmer.grown == 0));
         let mut taken: Vec<Rect> = Vec::new();
-        for (is_selected, (x, half), sides, entry) in labels.into_iter().rev() {
+        for (is_selected, (x, half), sides, swimmer) in labels {
             let name = match selected {
                 _ if is_selected => colors.selected(),
                 Some(_) => colors.quiet(),
                 None => colors.strong(),
             };
-            let label = label(entry, name, colors);
+            let label = label(swimmer, name, colors);
             let width = u16::try_from(label.width())
                 .unwrap_or(area.width)
                 .min(area.width);
@@ -322,7 +364,7 @@ impl Tank {
             // Under the animal, or above it if another name is there. The name
             // tells the age too, so it goes over the animal before it goes into
             // another layer.
-            let (top, bottom) = layer(depth(entry, now), &lines);
+            let (top, bottom) = layer(depth(&swimmer.entry, now), &lines);
             let [under, above] = sides;
             let inside = |row: f32| row.clamp(top, bottom - 1.0);
             let place = [under, above, inside(under), inside(above)]
@@ -368,13 +410,19 @@ impl Tank {
     }
 }
 
-/// The name and the size of an animal, to show next to it.
-fn label(entry: &Entry, name: Style, colors: Colors) -> Line<'static> {
+/// The name and the size of an animal, to show next to it, and its growth.
+fn label(swimmer: &Swimmer, name: Style, colors: Colors) -> Line<'static> {
+    let entry = &swimmer.entry;
     let text = format::shorten(&format::name(entry), NAME_WIDTH);
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(format!(" {text} "), name),
         Span::styled(format!(" {} ", format::size(entry.bytes)), colors.number()),
-    ])
+    ];
+    if swimmer.grown > 0 {
+        let change = format::change(0, swimmer.grown);
+        spans.push(Span::styled(format!(" {change} "), colors.growth()));
+    }
+    Line::from(spans)
 }
 
 /// Whether the aquarium fits.
@@ -418,7 +466,7 @@ mod tests {
     fn tank(entries: &[(&str, u64, u64)]) -> Tank {
         let mut tank = Tank::default();
         for (name, bytes, days) in entries {
-            tank.add(Entry::example(name, *bytes, *days));
+            tank.add(Entry::example(name, *bytes, *days), 0);
         }
         tank
     }
@@ -629,11 +677,8 @@ mod tests {
     fn names_a_small_animal_only_while_it_is_selected() {
         let mut tank = tank(&[]);
         for index in 0..60 {
-            tank.add(Entry::example(
-                &format!("file-{index}"),
-                5000 - index,
-                index * 9,
-            ));
+            let name = format!("file-{index}");
+            tank.add(Entry::example(&name, 5000 - index, index * 9), 0);
         }
 
         assert_eq!(
@@ -649,7 +694,7 @@ mod tests {
         let mut tank = tank(&[]);
         for index in 0..300_u16 {
             let bytes = 90_000_000 - u64::from(index) * 1000;
-            tank.add(Entry::example(&format!("file-{index}"), bytes, 5));
+            tank.add(Entry::example(&format!("file-{index}"), bytes, 5), 0);
         }
         let place = |selected| {
             let poses = tank.poses(AREA, selected, Entry::now());
@@ -663,6 +708,40 @@ mod tests {
             assert_eq!(animal.len(), ANIMALS + 1);
             assert_eq!(animal[..ANIMALS], others, "the others stay in place");
         }
+    }
+
+    #[test]
+    fn what_grew_is_fat_and_has_a_name() {
+        let mut tank = tank(&[]);
+        for index in 0..60_u8 {
+            // The largest did not grow, and some of the others did.
+            let grown = if index % 6 == 5 {
+                u64::from(index) * 1000
+            } else {
+                0
+            };
+            let name = format!("file-{index}");
+            tank.add(
+                Entry::example(&name, 90_000_000 - u64::from(index), 5),
+                grown,
+            );
+        }
+        assert_eq!(tank.most_grown(), [35, 29, 23, 17, 11], "59 is plankton");
+
+        let poses = tank.poses(AREA, None, Entry::now());
+        assert!(poses[35].girth > 1.2 && (poses[34].girth - 1.0).abs() < 0.01);
+        let picture = picture(&tank, AREA, None, Colors::None);
+        assert!(row_of(&picture, " file-35  89.9 MB  +35.0 kB ").is_some());
+    }
+
+    #[test]
+    fn the_more_is_new_the_fatter_it_is() {
+        let girth = |bytes, grown| Swimmer::new(Entry::example("a", bytes, 0), grown).girth();
+        assert!((girth(GB, 0) - 1.0).abs() < 0.01);
+        assert!(girth(GB, 1) > 1.2);
+        assert!(girth(GB, GB / 2) > girth(GB, GB / 4));
+        assert!(girth(GB, GB) < 1.8);
+        assert!(girth(0, GB) < 1.8, "it cannot burst");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::canvas::{Rgb, whole};
 const INK: Rgb = [6.0, 16.0, 34.0];
 const WHITE: Rgb = [255.0, 255.0, 255.0];
 const GOLD: Rgb = [255.0, 214.0, 120.0];
+const CORAL: Rgb = [255.0, 142.0, 110.0];
 const MIST: Rgb = [170.0, 204.0, 220.0];
 
 /// The colors that the terminal can show.
@@ -69,6 +70,11 @@ impl Colors {
     /// Numbers.
     pub(crate) fn number(self) -> Style {
         self.on_ink(GOLD)
+    }
+
+    /// How much something grew.
+    pub(crate) fn growth(self) -> Style {
+        self.on_ink(CORAL).add_modifier(Modifier::BOLD)
     }
 
     /// Explanations.

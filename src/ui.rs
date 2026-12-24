@@ -2,6 +2,7 @@
 
 use std::{env, time::SystemTime};
 
+use jiff::civil::Date;
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -10,7 +11,13 @@ use ratatui::{
     widgets::Block,
 };
 
-use crate::{app::App, format, scan::Entry, tank, theme::Colors};
+use crate::{
+    app::App,
+    format,
+    scan::Entry,
+    tank::{self, Swimmer},
+    theme::Colors,
+};
 
 const KEYS: [(&str, &str); 6] = [
     ("Tab", "next"),
@@ -48,16 +55,17 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
     let colors = app.colors;
     frame.render_widget(Block::new().style(colors.quiet()), frame.area());
     draw_header(frame, header, app);
-    if app.shows_list || !tank::fits(main) {
+    let is_list = app.shows_list || !tank::fits(main);
+    if is_list {
         draw_list(frame, main, app, now);
     } else {
         let buffer = frame.buffer_mut();
         app.tank.draw(main, buffer, app.position(), colors, now);
     }
-    let line = match (&app.message, app.entry()) {
+    let line = match (&app.message, app.position()) {
         (Some(message), _) => Line::styled(format!(" {message} "), colors.selected()),
-        (None, Some(entry)) => details(entry, app, now),
-        (None, None) => pairs(&LEGEND, " = ", colors.quiet(), colors.strong()),
+        (None, Some(index)) => details(&app.tank.swimmers()[index], app, now),
+        (None, None) => legend(app, is_list, info.width),
     };
     frame.render_widget(line, info);
     let keys = pairs(&KEYS, " ", colors.strong(), colors.quiet());
@@ -75,8 +83,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             if count == 1 { "" } else { "s" }
         )),
     ];
-    if app.skipped > 0 {
-        facts.push(Span::raw(format!(" {} not counted ", app.skipped)));
+    if !app.skipped.is_empty() {
+        let count = app.skipped.len();
+        facts.push(Span::raw(format!(" {count} not counted ")));
     }
     if app.is_scanning {
         facts.push(Span::styled(" scanning... ", colors.selected()));
@@ -93,9 +102,32 @@ fn total(app: &App) -> u64 {
     app.tank.entries().map(|entry| entry.bytes).sum()
 }
 
+/// How to read the picture or the list. What grew comes first, because a narrow
+/// window has no room for the last ones.
+fn legend(app: &App, is_list: bool, width: u16) -> Line<'static> {
+    let since = since(app).map(|day| format!("grew since {day}"));
+    let sign = if is_list { "+" } else { "fat" };
+    let growth = since.iter().map(|since| (sign, since.as_str()));
+    let picture = LEGEND.into_iter().filter(|_| !is_list);
+    let mut words: Vec<_> = growth.chain(picture).collect();
+    loop {
+        let line = pairs(&words, " = ", app.colors.quiet(), app.colors.strong());
+        if line.width() <= width.into() {
+            return line;
+        }
+        words.pop();
+    }
+}
+
+/// Since when something here grew, or nothing if nothing did.
+fn since(app: &App) -> Option<Date> {
+    let baseline = app.baseline.as_ref().filter(|_| app.tank.has_growth())?;
+    Some(baseline.day)
+}
+
 /// Pairs of words in two styles, on one line.
 fn pairs(
-    words: &[(&'static str, &'static str)],
+    words: &[(&str, &str)],
     between: &'static str,
     first: Style,
     second: Style,
@@ -111,13 +143,20 @@ fn pairs(
 }
 
 /// What is known about the selected entry.
-fn details(entry: &Entry, app: &App, now: SystemTime) -> Line<'static> {
-    let colors = app.colors;
+fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
+    let (entry, colors) = (&swimmer.entry, app.colors);
     let percent = entry.bytes.saturating_mul(100) / total(app).max(1);
     let name = format::shorten(&format::name(entry), 40);
+    let growth = match since(app) {
+        Some(day) if swimmer.grown > 0 => {
+            format!("  {} since {day}", format::change(0, swimmer.grown))
+        }
+        _ => String::new(),
+    };
     Line::from(vec![
         Span::styled(format!(" {name} "), colors.selected()),
         Span::styled(format!("  {}", format::size(entry.bytes)), colors.number()),
+        Span::styled(growth, colors.growth()),
         Span::raw(format!("  {percent}% of this folder")),
         Span::styled(format!("  {}", age(entry, now)), colors.strong()),
         Span::raw(format!("  {}", tank::species(entry, now).meaning())),
@@ -138,10 +177,15 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App, now: SystemTime) {
         .entries()
         .next()
         .map_or(1, |entry| entry.bytes.max(1));
-    let page = app.tank.entries().enumerate().skip(start);
-    for ((index, entry), row) in page.zip(area.rows()) {
+    let page = app.tank.swimmers().iter().enumerate().skip(start);
+    for ((index, swimmer), row) in page.zip(area.rows()) {
         let is_selected = Some(index) == selected;
-        frame.render_widget(list_row(entry, is_selected, largest, app.colors, now), row);
+        let mut line = list_row(&swimmer.entry, is_selected, largest, app.colors, now);
+        if swimmer.grown > 0 {
+            let change = format!(" {}", format::change(0, swimmer.grown));
+            line.push_span(Span::styled(change, app.colors.growth()));
+        }
+        frame.render_widget(line, row);
     }
 }
 
@@ -173,14 +217,19 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
+    use crate::{
+        growth::Baseline,
+        history::Record,
+        scan::{SkipReason, Skipped},
+    };
 
     /// An aquarium of an empty folder, with entries that are not on the disk.
     fn app(entries: &[(&str, u64, u64)]) -> (App, TempDir) {
         let root = tempdir().unwrap();
-        let mut app = App::open(root.path()).unwrap();
+        let mut app = App::open(root.path(), None).unwrap();
         app.is_scanning = false;
         for (name, bytes, days) in entries {
-            app.tank.add(Entry::example(name, *bytes, *days));
+            app.tank.add(Entry::example(name, *bytes, *days), 0);
         }
         (app, root)
     }
@@ -211,7 +260,12 @@ mod tests {
     #[test]
     fn tells_what_the_scan_left_out_and_that_it_still_runs() {
         let (mut app, _root) = app(&[]);
-        app.skipped = 3;
+        app.skipped = ["a", "b", "c"]
+            .map(|path| Skipped {
+                path: path.into(),
+                reason: SkipReason::OtherDisk,
+            })
+            .into();
         app.is_scanning = true;
 
         let rows = picture(&app, 100, 30);
@@ -229,6 +283,44 @@ mod tests {
 
         let expected = " a.txt   3.0 MB  75% of this folder  3 months  clownfish: a document";
         assert_eq!(facts.trim_end(), expected);
+    }
+
+    #[test]
+    fn tells_what_grew_and_since_when() {
+        let (mut app, root) = app(&[("a.txt", 3_000_000, 90)]);
+        let day = jiff::civil::date(2026, 12, 24);
+        let baseline = Baseline::new(root.path(), day, Record::default()).unwrap();
+        app.baseline = Some(baseline.into());
+        let rows = picture(&app, 100, 30);
+        assert!(rows[28].starts_with(" deeper = older"), "{}", rows[28]);
+
+        app.tank
+            .add(Entry::example("b.zip", 90_000_000, 0), 60_000_000);
+
+        let rows = picture(&app, 100, 30);
+        let expected = " fat = grew since 2026-12-24   deeper = older";
+        assert!(rows[28].starts_with(expected), "{}", rows[28]);
+        app.selected = Some("b.zip".into());
+        let rows = picture(&app, 100, 30);
+        let expected = " b.zip   90.0 MB  +60.0 MB since 2026-12-24  96% of";
+        assert!(rows[28].starts_with(expected), "{}", rows[28]);
+        app.selected = None;
+        let rows = picture(&app, 70, 30);
+        assert!(
+            rows[28].trim_end().ends_with("longer = larger"),
+            "{}",
+            rows[28]
+        );
+
+        app.shows_list = true;
+        let rows = picture(&app, 100, 30);
+        assert_eq!(rows[28].trim_end(), " + = grew since 2026-12-24");
+        assert!(
+            rows[1].trim_end().ends_with(" b.zip  +60.0 MB"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[2].trim_end().ends_with(" a.txt"), "{}", rows[2]);
     }
 
     #[test]

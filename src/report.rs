@@ -12,7 +12,7 @@ use jiff::civil::Date;
 
 use crate::{
     Error, format,
-    growth::Comparison,
+    growth::{Baseline, Comparison},
     history::{self, History, Newest, Record},
     measure,
 };
@@ -67,7 +67,7 @@ pub(crate) fn record(out: &mut impl Write, notes: &mut impl Write) -> Result<(),
     let path = format::printable(home.path.as_os_str());
     writeln!(notes, "Scanning {path}")?;
     let (entries, skipped) = measure(&home.path)?;
-    let record = Record::new(&home.path, entries, skipped);
+    let record = Record::new(&home.path, &entries, &skipped);
 
     let today = today();
     let previous = home
@@ -112,6 +112,16 @@ pub(crate) fn summary(out: &mut impl Write, notes: &mut impl Write) -> Result<()
         writeln!(notes, "Scanning in the background for the next summary.")?;
     }
     Ok(())
+}
+
+/// The newest record before today. The aquarium works without one, so nothing
+/// here is an error.
+pub(crate) fn baseline() -> Option<Baseline> {
+    let home = Home::find().ok()?;
+    let today = today();
+    let newest = home.history.newest(|day| *day < today).ok()?;
+    let (day, record) = newest.record?;
+    Baseline::new(&home.path, day, record).ok()
 }
 
 fn today() -> Date {

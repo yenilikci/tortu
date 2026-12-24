@@ -410,16 +410,23 @@ pub(crate) struct Pose {
     pub(crate) facing: f32,
     /// How far the beat of the tail is.
     pub(crate) phase: f32,
+    /// How fat it is. 1 is normal.
+    pub(crate) girth: f32,
 }
 
 impl Pose {
+    /// Half of the height in rows, for an animal of this kind.
+    pub(crate) fn high(&self, species: Species) -> f32 {
+        self.length * self.girth * species.half_height() / 2.0
+    }
+
     /// Changes a position on the canvas to the coordinates of the animal.
     fn locate(&self, x: f32, y: f32) -> (f32, f32) {
         // Seen from the front, a fish is still a little wide.
         let wide = self.facing.abs().max(0.3).copysign(self.facing);
         let u = (x - self.x) / (self.length * wide);
         // A row is as high as two columns are wide.
-        let v = (y - self.y) * 2.0 / self.length;
+        let v = (y - self.y) * 2.0 / (self.length * self.girth);
         // The body bends, and the tail more than the head.
         let bend = 0.03 * (self.phase + u * 6.0).sin() * (0.5 - u);
         (u, v + bend)
@@ -429,7 +436,7 @@ impl Pose {
 /// Draws an animal. `tint` changes each color, for example for the depth.
 pub(crate) fn draw(canvas: &mut Canvas, species: Species, pose: &Pose, tint: impl Fn(Rgb) -> Rgb) {
     let wide = pose.length * 0.52 + 1.0;
-    let high = pose.length * (species.half_height() + 0.03) / 2.0 + 0.5;
+    let high = pose.high(species) + pose.length * 0.02 + 0.5;
     let (x, y) = (pose.x - wide..pose.x + wide, pose.y - high..pose.y + high);
     let look = species.look();
     let color = |u: f32, v: f32| match species {
@@ -575,16 +582,25 @@ mod tests {
     /// Draws one animal in the middle of an empty canvas, without colors.
     fn picture(species: Species, length: f32, facing: f32) -> Vec<String> {
         let mut canvas = Canvas::new(AREA.width, AREA.height, |_, _| [0.0; 3]);
-        let pose = Pose {
+        draw(&mut canvas, species, &pose(length, facing), |color| color);
+        rows(&canvas, Colors::None)
+    }
+
+    /// In the middle of the canvas.
+    fn pose(length: f32, facing: f32) -> Pose {
+        Pose {
             x: 30.0,
             y: 15.0,
             length,
             facing,
             phase: 0.0,
-        };
-        draw(&mut canvas, species, &pose, |color| color);
+            girth: 1.0,
+        }
+    }
+
+    fn rows(canvas: &Canvas, colors: Colors) -> Vec<String> {
         let mut buffer = Buffer::empty(AREA);
-        canvas.show(AREA, &mut buffer, Colors::None);
+        canvas.show(AREA, &mut buffer, colors);
         let rows = buffer.content.chunks(AREA.width.into());
         rows.map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect())
             .collect()
@@ -651,20 +667,35 @@ mod tests {
     fn scales_open_to_the_tail() {
         let has = |facing, symbol| {
             let mut canvas = Canvas::new(60, 30, |_, _| [0.0; 3]);
-            let pose = Pose {
-                x: 30.0,
-                y: 15.0,
-                length: 40.0,
-                facing,
-                phase: 0.0,
-            };
-            draw(&mut canvas, Species::Goldfish, &pose, |color| color);
-            let mut buffer = Buffer::empty(AREA);
-            canvas.show(AREA, &mut buffer, Colors::All);
-            buffer.content.iter().any(|cell| cell.symbol() == symbol)
+            draw(
+                &mut canvas,
+                Species::Goldfish,
+                &pose(40.0, facing),
+                |color| color,
+            );
+            let picture = rows(&canvas, Colors::All);
+            picture.iter().any(|row| row.contains(symbol))
         };
         assert!(has(1.0, ")") && !has(1.0, "("));
         assert!(has(-1.0, "(") && !has(-1.0, ")"));
+    }
+
+    #[test]
+    fn a_fat_animal_is_higher_and_not_longer() {
+        let covers = |girth| {
+            let mut canvas = Canvas::new(60, 30, |_, _| [0.0; 3]);
+            let pose = Pose {
+                girth,
+                ..pose(30.0, 1.0)
+            };
+            draw(&mut canvas, Species::Turtle, &pose, |color| color);
+            let picture = rows(&canvas, Colors::None);
+            let high = picture.iter().filter(|row| !row.trim().is_empty());
+            (extent(&picture), high.count())
+        };
+        let (normal, fat) = (covers(1.0), covers(1.7));
+        assert_eq!(normal.0, fat.0);
+        assert!(fat.1 > normal.1 + 2, "{normal:?} {fat:?}");
     }
 
     #[test]

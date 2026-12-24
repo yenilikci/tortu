@@ -9,6 +9,8 @@ use std::{
 
 use tempfile::tempdir;
 
+mod common;
+
 /// Opens the aquarium in a new terminal, which the program `script` makes.
 fn in_a_terminal(folder: &Path, size: &str) -> Command {
     let tortu = env!("CARGO_BIN_EXE_tortu");
@@ -19,14 +21,18 @@ fn in_a_terminal(folder: &Path, size: &str) -> Command {
     } else {
         command.args(["-qec", &line, "/dev/null"]);
     }
-    command.env("TERM", "xterm-256color");
+    command.env("TERM", "xterm-256color").env("HOME", folder);
+    command.env_remove("XDG_DATA_HOME");
     command
 }
 
 #[test]
 fn swims_until_the_user_quits_and_leaves_the_terminal_clean() {
     let root = tempdir().unwrap();
-    fs::write(root.path().join("fish.txt"), vec![7; 50_000]).unwrap();
+    fs::write(root.path().join("fish.txt"), vec![7; 21_000_000]).unwrap();
+    let records = common::records(root.path());
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join("2020-01-01.tsv"), "tortu-history 1\n0\t\n").unwrap();
     let mut child = in_a_terminal(root.path(), "cols 100 rows 30")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -54,6 +60,7 @@ fn swims_until_the_user_quits_and_leaves_the_terminal_clean() {
 
     assert!(child.wait().unwrap().success());
     let text = String::from_utf8_lossy(&shown);
+    assert!(text.contains("+21.0 MB"), "it did not show what grew");
     let (enter, leave) = (text.find("\u{1b}[?1049h"), text.rfind("\u{1b}[?1049l"));
     assert!(
         enter.is_some() && enter < leave,

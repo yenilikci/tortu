@@ -1,8 +1,20 @@
 //! Finds what made the home folder grow or shrink between two records.
 
-use std::{cmp::Reverse, collections::BTreeMap, path::Path};
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    slice,
+};
 
-use crate::{history::Record, scan::LARGE_BYTES};
+use jiff::civil::Date;
+
+use crate::{
+    history::Record,
+    scan::{Entry, LARGE_BYTES, Skipped},
+};
 
 /// The sizes in a record that can be compared.
 type Sizes<'a> = BTreeMap<&'a Path, u64>;
@@ -77,13 +89,9 @@ fn readable_in_both<'a>(record: &'a Record, other: &Record) -> Sizes<'a> {
 fn causes<'a>(before: &Sizes<'a>, after: &Sizes<'a>) -> Vec<Difference<'a>> {
     let mut parts: BTreeMap<&Path, Vec<Difference<'a>>> = BTreeMap::new();
     for (path, bytes) in after {
-        let old = before.get(path).copied();
-        // What is not in a record may have been almost large enough for it.
-        let certain = bytes.saturating_sub(old.unwrap_or(LARGE_BYTES));
         if let Some(folder) = path.parent()
-            && certain >= LARGE_BYTES
+            && let Some(bytes) = growth(before.get(path), *bytes)
         {
-            let bytes = bytes - old.unwrap_or_default();
             parts
                 .entry(folder)
                 .or_default()
@@ -108,11 +116,69 @@ fn causes<'a>(before: &Sizes<'a>, after: &Sizes<'a>) -> Vec<Difference<'a>> {
     causes
 }
 
+/// How much something grew, if it certainly grew enough to matter.
+fn growth(before: Option<&u64>, after: u64) -> Option<u64> {
+    // What is not in a record may have been almost large enough for it.
+    let most = before.copied().unwrap_or(LARGE_BYTES);
+    let is_certain = after.saturating_sub(most) >= LARGE_BYTES;
+    is_certain.then(|| after - before.copied().unwrap_or_default())
+}
+
+/// The newest record before today, to compare with what the aquarium scans.
+#[derive(Debug)]
+pub(crate) struct Baseline {
+    pub(crate) day: Date,
+    record: Record,
+    home: PathBuf,
+    device: u64,
+}
+
+impl Baseline {
+    /// # Errors
+    ///
+    /// Returns an error if the home folder cannot be read.
+    pub(crate) fn new(home: &Path, day: Date, record: Record) -> io::Result<Self> {
+        Ok(Self {
+            day,
+            record,
+            // As the aquarium has it, without symbolic links.
+            home: fs::canonicalize(home)?,
+            device: fs::metadata(home)?.dev(),
+        })
+    }
+
+    /// Whether `folder` is on the disk of the record. Other disks are not in a
+    /// record, so everything on them would look new.
+    pub(crate) fn has_disk_of(&self, folder: &Path) -> bool {
+        fs::metadata(folder).is_ok_and(|it| it.dev() == self.device)
+    }
+
+    /// How much an entry of `folder` grew since the record, or 0 if it did not
+    /// or nobody knows. `skipped` is what the scan of the entry left out.
+    pub(crate) fn growth(&self, folder: &Path, entry: &Entry, skipped: &[Skipped]) -> u64 {
+        let path = folder.join(&entry.name);
+        let Ok(path) = path.strip_prefix(&self.home) else {
+            return 0;
+        };
+        let was_hidden = |it: &Path| self.record.unreadable.contains(it);
+        if path.ancestors().any(was_hidden) {
+            return 0;
+        }
+        let before = self.record.inside(path);
+        let after = Record::new(&self.home, slice::from_ref(entry), skipped);
+        let Comparison { before, after, .. } = Comparison::new(&before, &after);
+        let bytes = after.get(path).copied().unwrap_or_default();
+        growth(before.get(path), bytes).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use jiff::civil::date;
+    use tempfile::tempdir;
 
     use super::*;
+    use crate::scan::{Large, SkipReason};
 
     const MB: u64 = 1_000_000;
 
@@ -213,5 +279,53 @@ mod tests {
         assert_eq!(closed.total(), (130 * MB, 100 * MB));
         assert_eq!(short(&closed.shrunk()), [("a".into(), 30)]);
         assert_eq!((opened.left_out, closed.left_out), (2, 2));
+    }
+
+    #[test]
+    fn compares_an_entry_with_the_record() {
+        let root = tempdir().unwrap();
+        let home = fs::canonicalize(root.path()).unwrap();
+        let old = record(
+            &[("", 900), ("a", 100), ("a/b", 50), ("ab", 700)],
+            &["a/locked", "closed"],
+        );
+        let baseline = Baseline::new(root.path(), date(2026, 12, 24), old).unwrap();
+        let grown = |folder: &str, name: &str, sizes: &[(&str, u64)], skipped: &[Skipped]| {
+            let large = |(path, size): &(&str, u64)| Large {
+                path: home.join(path),
+                bytes: size * MB,
+            };
+            let entry = Entry {
+                large: sizes.iter().map(large).collect(),
+                ..Entry::example(name, sizes[0].1 * MB, 0)
+            };
+            baseline.growth(&home.join(folder), &entry, skipped) / MB
+        };
+        let locked = Skipped {
+            path: home.join("a/locked"),
+            reason: SkipReason::Unreadable(io::ErrorKind::PermissionDenied.into()),
+        };
+
+        assert_eq!(grown("", "a/", &[("a", 160)], &[locked]), 60);
+        let opened = [("a", 960), ("a/locked", 800)];
+        assert_eq!(grown("", "a/", &opened, &[]), 60, "it was locked before");
+        assert_eq!(grown("a", "b/", &[("a/b", 90)], &[]), 40);
+        assert_eq!(grown("a", "b/", &[("a/b", 40)], &[]), 0, "it shrank");
+        assert_eq!(grown("a", "new/", &[("a/new", 70)], &[]), 70);
+        assert_eq!(grown("closed", "x/", &[("closed/x", 70)], &[]), 0);
+        assert_eq!(grown("/other", "a/", &[("/other/a", 500)], &[]), 0);
+    }
+
+    #[test]
+    fn a_record_is_about_one_disk() {
+        let root = tempdir().unwrap();
+        let day = date(2026, 12, 24);
+        let mut baseline = Baseline::new(root.path(), day, Record::default()).unwrap();
+        assert!(baseline.has_disk_of(root.path()));
+        assert!(!baseline.has_disk_of(&root.path().join("missing")));
+
+        baseline.device += 1;
+        assert!(!baseline.has_disk_of(root.path()));
+        assert!(Baseline::new(&root.path().join("missing"), day, Record::default()).is_err());
     }
 }

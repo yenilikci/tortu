@@ -21,13 +21,14 @@ cargo install --locked --path tortu
 tortu ~/Downloads
 ```
 
-![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files](docs/aquarium.png)
+![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files and of what grew](docs/aquarium.png)
 
 The aquarium is a chart of the folder:
 
 - **Depth is age.** What changed today swims at the surface, and what nobody changed for a year is at the bottom. An age with more in it gets more room.
 - **Length is size.** The 40 largest entries are animals, and up to 150 more are plankton. An entry that you select in the list becomes an animal too, however small it is.
 - **The animal is the kind.** Turtles are folders. Pictures are angelfish, films and music are tangs, archives are pufferfish, code is a tetra, documents are clownfish, and other files are goldfish. From 1 GB, a file is a shark, and from 10 GB a whale. After a year without a change, only bones are left.
+- **Fat is growth.** What grew by 10 MB or more since the newest record from an earlier day is fatter and has the change next to its name, for example `+700.0 MB`. This works in your home folder and below it, once [`tortu record`](#what-made-it-grow) has saved a record.
 
 | Key | What it does |
 | --- | --- |
@@ -39,6 +40,8 @@ The aquarium is a chart of the folder:
 | `Q` | Quit |
 
 The aquarium looks best in a terminal with 24-bit colors. It also works with 256 colors, and without colors if `NO_COLOR` is set. In a window smaller than 50 by 17 characters, you see the list.
+
+### List
 
 ```sh
 tortu scan ~/Downloads
@@ -52,6 +55,8 @@ tortu scan ~/Downloads
 ```
 
 The list shows the space each entry takes on disk, largest first, and the time since the newest change inside it. Files with several hard links count once. Symbolic links and other disks are not followed. Anything that could not be read is listed at the end.
+
+### What made it grow
 
 ```sh
 tortu record
