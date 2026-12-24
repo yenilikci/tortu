@@ -10,7 +10,9 @@ tortu never deletes a file. The clean-up only moves what you picked to the Trash
 
 ## Install
 
-Runs on macOS and Linux. There is no release yet, so build it from source with [rustup](https://rustup.rs):
+Works on macOS. The code supports Linux too, but nobody has tried it there yet.
+
+There is no release yet, so build it from source with [rustup](https://rustup.rs):
 
 ```sh
 git clone https://github.com/yenilikci/tortu
@@ -23,7 +25,9 @@ cargo install --locked --path tortu
 tortu ~/Downloads
 ```
 
-![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files and of what grew. Two turtles hang on fishing lines, because they are in the basket](docs/aquarium.png)
+![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files and of what grew](docs/aquarium.png)
+
+All files in the pictures and examples are made up.
 
 The aquarium is a chart of the folder:
 
@@ -33,7 +37,7 @@ The aquarium is a chart of the folder:
 - **Fat is growth.** What grew by 10 MB or more since the newest record from an earlier day is fatter and has the change next to its name, for example `+700.0 MB`. This works in your home folder and below it, once [`tortu record`](#what-made-it-grow) has saved a record.
 - **Murky water is a full disk.** From 75% on, the water gets murkier and the animals get slower. The line under the picture says how full the disk is. The water gets clear again as soon as there is more room, for example when you empty the Trash.
 
-![The same aquarium in murky green water. The line under it says that the disk is 98% full](docs/murky.png)
+![The same aquarium in murky green water. The line under it says that the disk is 97% full](docs/murky.png)
 
 | Key | What it does |
 | --- | --- |
@@ -53,13 +57,13 @@ The aquarium looks best in a terminal with 24-bit colors. It also works with 256
 
 ### Find things
 
-![The same aquarium in dark water, with a green ring of sound. One fish is bright, and three turtles have something inside that fits](docs/sonar.png)
+![The same aquarium in dark water, with a green ring of sound. A shark and a blue fish are bright, and three turtles have something inside that fits](docs/sonar.png)
 
 Press `/` and write what you look for. The sonar shows it while you write: what fits is bright, and the rest is dark. An entry has to fit every word:
 
 | Word | What it finds |
 | --- | --- |
-| `.mp4` or `holiday` | A part of the name. Capitals and marks on letters do not matter, so `ozet` finds `Özet.pdf` |
+| `.mp4` or `wedding` | A part of the name. Capitals and marks on letters do not matter, so `ozet` finds `Özet.pdf` |
 | `>500mb` or `<1.5gb` | A size, in `b`, `kb`, `mb`, `gb` or `tb` |
 | `>1y` or `<7d` | The time since the last change, in `d`, `w`, `mo` or `y` |
 | `/` | Folders, because their names end with it |
@@ -74,6 +78,8 @@ For `=`, tortu reads the files that have the same length and compares every byte
 On APFS, a copy that was made in the Finder can share its space with the first file. Then you get less space back than its size.
 
 ### Clean up
+
+![The question before the clean-up: 11 files and folders with their sizes, ages and paths. A note says that one of them can be installed again](docs/clean-up.png)
 
 1. Select an entry and press `Space`, or [find](#find-things) several and press `N`. They are in the basket now and hang on fishing lines. The basket stays with you when you go to other folders.
 2. Press `T`. You see everything in the basket with its path, size and age. `Space` takes something out again.
@@ -91,11 +97,11 @@ Some things stay where they are, and tortu tells you why:
 
 If a `target` folder is next to a `Cargo.toml`, or a `node_modules` folder next to a `package.json`, tortu says that it can be made again.
 
-On macOS, the clean-up needs version 15 or newer. On Linux, it works for files on the same disk as the Trash of your home folder.
+On macOS, the clean-up needs version 15 or newer. On Linux, it is made for files on the same disk as the Trash of your home folder. Nobody has tried that yet, so test it with a file that you do not need.
 
 ### Earlier days
 
-![The same aquarium two weeks earlier, in the brown colors of an old photograph. The date is at the top, and some animals are smaller](docs/past.png)
+![The same aquarium nine days earlier, in the brown colors of an old photograph. The date is at the top, and some animals are smaller](docs/past.png)
 
 With a few [records](#what-made-it-grow), the left arrow takes your home folder back to the day of the record before, and the right arrow forward again. What is there on both days stays in its place and changes its size, so you see what grew. You can also open folders that no longer exist.
 
@@ -105,15 +111,19 @@ Today, the right arrow looks into the future: it tells when the disk is full at 
 
 ### List
 
+![The entries of the aquarium as a list with sizes, bars, ages and names. What grew has the change next to its name](docs/list.png)
+
+`L` shows the aquarium as a list. To get one without the aquarium, for example for a script:
+
 ```sh
 tortu scan ~/Downloads
 ```
 
 ```text
-  6.2 GB  3 years    backup-2023.zip
-  1.8 GB  today      meeting.mov
-412.5 MB  4 months   photos/
-  8.4 GB             total
+420.0 MB  3 years    eggs-in-one-basket.zip
+180.0 MB  today      long-story-short.mov
+ 41.0 MB  4 months   holiday-snaps/
+641.0 MB             total
 ```
 
 The list shows the space each entry takes on disk, largest first, and the time since the newest change inside it. Files with several hard links count once. Symbolic links and other disks are not followed. Anything that could not be read is listed at the end.
@@ -125,11 +135,14 @@ tortu record
 ```
 
 ```text
-Your home folder takes 48.2 GB.
-Since 2026-12-18: +8.3 GB
-  +7.1 GB  ~/Downloads/backup.zip
-  +1.4 GB  ~/Library/Caches
--200.0 MB  ~/old-project
+Your home folder takes 18.8 GB.
+Since 2026-12-23: +458.8 MB
++364.0 MB  ~/great-white-wedding.mp4
+ +29.4 MB  ~/just-keep-swimming.mp4
+ +18.0 MB  ~/side-projects
+ +15.0 MB  ~/memory-leak.sqlite
+ +11.8 MB  ~/node_modules
+At the pace of the last 30 days, the disk is full in about 7 weeks.
 ```
 
 This saves the size and the age of every file and folder of 10 MB or more in your home folder, one record a day, and compares it with the record before. The report names what explains the change: it goes down into a folder as long as a few things inside make up at least 80% of its growth. What only one of the two scans could read does not count as a change.
