@@ -11,7 +11,7 @@ use std::{
 use jiff::civil::Date;
 
 use crate::{
-    Error, format,
+    Error, forecast, format,
     growth::{Baseline, Comparison},
     history::{Found, History, Record},
     measure,
@@ -52,6 +52,11 @@ impl Home {
         Ok(true)
     }
 
+    /// Writes when the disk is full, if the records are enough to tell.
+    fn write_forecast(&self, out: &mut impl Write) -> io::Result<()> {
+        forecast::tell(&self.path, &self.history).map_or(Ok(()), |it| writeln!(out, "{it}"))
+    }
+
     fn error(&self, source: io::Error) -> Error {
         let path = self.history.folder.clone();
         Error::History { path, source }
@@ -77,6 +82,7 @@ pub(crate) fn record(out: &mut impl Write, notes: &mut impl Write) -> Result<(),
     let total = format::size(record.total());
     writeln!(out, "Your home folder takes {total}.")?;
     write_changes(&home.path, &previous, &record, out, notes)?;
+    home.write_forecast(out)?;
     if !record.unreadable.is_empty() {
         let count = record.unreadable.len();
         let hint = "`tortu scan ~` lists them.";
@@ -100,6 +106,7 @@ pub(crate) fn summary(out: &mut impl Write, notes: &mut impl Write) -> Result<()
         writeln!(out, "Your home folder took {total} on {day}.")?;
         let previous = find(&|it| it < day)?;
         write_changes(&home.path, &previous, record, out, notes)?;
+        home.write_forecast(out)?;
     } else {
         writeln!(out, "There is no record of your home folder yet.")?;
     }

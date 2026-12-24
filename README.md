@@ -74,6 +74,8 @@ With a few [records](#what-made-it-grow), the left arrow takes your home folder 
 
 A record has only what took 10 MB or more, so smaller things are missing. The basket is only for today.
 
+Today, the right arrow looks into the future: it tells when the disk is full at the pace of the last 30 days. `tortu record` and `tortu summary` tell it too. This needs at least four records from a week or more, and a home folder that grows steadily. Otherwise tortu does not guess.
+
 ### List
 
 ```sh

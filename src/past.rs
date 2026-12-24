@@ -12,7 +12,7 @@ use std::{
 use jiff::civil::Date;
 
 use crate::{
-    format,
+    forecast, format,
     growth::Comparison,
     history::{self, History, Record},
     report,
@@ -59,6 +59,11 @@ impl Records {
         let today = report::today();
         let found = self.history.oldest(|it| *it > day && *it < today)?;
         self.look(found.record)
+    }
+
+    /// When the disk is full, if the records are enough to tell.
+    pub(crate) fn forecast(&self) -> Option<String> {
+        forecast::tell(&self.home, &self.history)
     }
 
     fn look(&self, found: Option<(Date, Record)>) -> io::Result<Option<Past>> {

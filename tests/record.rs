@@ -188,6 +188,26 @@ fn a_summary_shows_the_newest_two_records() {
 }
 
 #[test]
+fn tells_when_the_disk_is_full_if_the_records_grow_steadily() {
+    let home = home(&[]);
+    let today = jiff::ZonedDateTime::now().date();
+    for (ago, bytes) in [(9, 9_000_000), (6, 9_500_000), (3, 10_000_000)] {
+        let day = today.checked_sub(jiff::ToSpan::days(ago)).unwrap();
+        let text = format!("tortu-history 1\n{bytes}\t\n");
+        fs::write(records(home.path()).join(format!("{day}.tsv")), text).unwrap();
+    }
+
+    // The first one saves the record of today, and then there are enough.
+    for command in ["record", "summary"] {
+        let (success, out, err) = run(command, home.path());
+
+        assert!(success, "{err}");
+        let start = "At the pace of the last 30 days, the disk ";
+        assert!(out.lines().last().unwrap().starts_with(start), "{out}");
+    }
+}
+
+#[test]
 fn a_summary_fails_when_the_records_cannot_be_used() {
     let home = tempdir().unwrap();
     fs::write(home.path().join(DATA.0), "in the way").unwrap();

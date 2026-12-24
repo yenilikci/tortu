@@ -288,7 +288,7 @@ impl App {
     }
 
     /// Goes to the record before the day on the screen, or to the one after it.
-    /// After the newest record comes today.
+    /// After the newest record comes today, and then a look into the future.
     fn travel(&mut self, is_back: bool) {
         let day = self.past.as_ref().map(|it| it.day);
         let found = match day {
@@ -307,7 +307,9 @@ impl App {
             Ok(None) if is_back => {
                 "There is no older record. `tortu record` saves one a day.".into()
             }
-            Ok(None) => "This is today.".into(),
+            Ok(None) => self.records.forecast().unwrap_or_else(|| {
+                "This is today. A forecast needs a week of records with steady growth.".into()
+            }),
             Err(error) => format!("Cannot read the records: {error}"),
         };
         self.message = Some(message);
@@ -590,6 +592,17 @@ mod tests {
         fs::write(home.join("records"), "in the way").unwrap();
         press(&mut app, &[KeyCode::Char('[')]);
         assert!(message(&app).starts_with("Cannot read the records: "));
+    }
+
+    #[test]
+    fn after_today_comes_the_forecast() {
+        let days = [(1, "50000\t\n"), (3, "40000\t\n"), (6, "30000\t\n")];
+        let (mut app, _, _root) = with_records(&[&days[..], &[(9, "20000\t\n")]].concat());
+
+        press(&mut app, &[KeyCode::Char(']')]);
+
+        let expected = "At the pace of the last 30 days, the disk has room for more than 2 years.";
+        assert_eq!(message(&app), expected);
     }
 
     #[test]

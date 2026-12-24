@@ -14,6 +14,7 @@ mod animal;
 mod app;
 mod basket;
 mod canvas;
+mod forecast;
 mod format;
 mod growth;
 mod history;

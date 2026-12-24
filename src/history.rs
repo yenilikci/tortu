@@ -12,7 +12,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, DirBuilder, File},
-    io::{self, Write as _},
+    io::{self, BufRead, BufReader, Write as _},
     ops::Bound,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -278,6 +278,18 @@ impl History {
         Ok(days)
     }
 
+    /// The size of the home folder on each day after `day`. Damaged records are
+    /// left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder cannot be listed.
+    pub(crate) fn totals_after(&self, day: Date) -> io::Result<Vec<(Date, u64)>> {
+        let days = self.days()?.into_iter().filter(|it| *it > day);
+        let total = |day: Date| Some((day, read_total(&self.file(day))?));
+        Ok(days.filter_map(total).collect())
+    }
+
     fn file(&self, day: Date) -> PathBuf {
         self.folder.join(format!("{day}.tsv"))
     }
@@ -336,6 +348,15 @@ fn read(path: &Path) -> io::Result<Record> {
         let message = format!("line {line} is not valid");
         io::Error::new(io::ErrorKind::InvalidData, message)
     })
+}
+
+/// Reads only the total, which is on the first line after the name of the
+/// format. A record can have many thousand lines.
+fn read_total(path: &Path) -> Option<u64> {
+    let lines = BufReader::new(File::open(path).ok()?).lines().take(2);
+    let start = lines.collect::<io::Result<Vec<_>>>().ok()?.join("\n");
+    let record = Record::from_text(&start).ok()?;
+    record.sizes.get(Path::new("")).map(|total| total.bytes)
 }
 
 /// Writes a path as one line of text. Control characters, `%` and bytes that
@@ -562,6 +583,27 @@ mod tests {
         assert_eq!(newest.damaged[0].1.to_string(), "line 2 is not valid");
         let none = history.newest(|day| day.day() < 1).unwrap();
         assert_eq!(none.record, None);
+    }
+
+    #[test]
+    fn reads_the_totals_of_some_days() {
+        let root = tempdir().unwrap();
+        let history = history(root.path());
+        for (day, total) in [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)] {
+            history.save(date(2026, 12, day), &record(total)).unwrap();
+        }
+        // One is damaged, one has no total, and one has another name.
+        fs::write(history.file(date(2026, 12, 3)), "tortu-history 1\n").unwrap();
+        fs::write(history.file(date(2026, 12, 4)), [0xff, 0xff]).unwrap();
+        fs::rename(
+            history.file(date(2026, 12, 5)),
+            history.folder.join("20261205.tsv"),
+        )
+        .unwrap();
+
+        let totals = history.totals_after(date(2026, 12, 1)).unwrap();
+
+        assert_eq!(totals, [(date(2026, 12, 2), 20)]);
     }
 
     #[test]

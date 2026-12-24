@@ -935,6 +935,7 @@ dependencies = [
  "clap",
  "jiff",
  "ratatui",
+ "rustix",
  "tempfile",
  "thiserror",
 ]
