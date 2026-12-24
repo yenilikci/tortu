@@ -25,7 +25,7 @@ use ratatui::{
 use crate::{
     basket::{Basket, Item, Refusal},
     copies::{Copies, Groups},
-    format,
+    forecast, format,
     growth::Baseline,
     past::{Past, Records},
     report,
@@ -149,6 +149,7 @@ impl App {
         while !self.is_done {
             self.receive();
             self.compare()?;
+            self.measure();
             let now = self.now();
             // The terminal shows the whole picture at once, and not half of it.
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
@@ -203,6 +204,16 @@ impl App {
             self.tank.add(entries);
             self.mark();
         }
+    }
+
+    /// Reads how full the disk is before every picture, so that the water gets
+    /// clear while the user empties the Trash. No record tells it for the past.
+    fn measure(&mut self) {
+        let used = match self.past {
+            Some(_) => None,
+            None => forecast::percent_used(&self.folder),
+        };
+        self.tank.used = used.unwrap_or_default();
     }
 
     /// Compares the files of the folder if the user looks for copies, and takes
@@ -753,6 +764,19 @@ mod tests {
         fs::write(home.join("records"), "in the way").unwrap();
         press(&mut app, &[KeyCode::Char('[')]);
         assert!(message(&app).starts_with("Cannot read the records: "));
+    }
+
+    #[test]
+    fn knows_only_today_how_full_the_disk_is() {
+        let (mut app, home, _root) = with_records(&[(2, "90000000\t\n50000000\tb\n")]);
+        app.tank.used = 101;
+        app.measure();
+        assert_eq!(Some(app.tank.used), forecast::percent_used(&home));
+
+        press(&mut app, &[KeyCode::Left]);
+        app.tank.used = 101;
+        app.measure();
+        assert_eq!(app.tank.used, 0);
     }
 
     #[test]

@@ -31,6 +31,9 @@ The aquarium is a chart of the folder:
 - **Length is size.** The largest entries are animals, up to 40 in a large window, and up to 150 more are plankton. An entry that you select in the list becomes an animal too, however small it is.
 - **The animal is the kind.** Turtles are folders. Pictures are angelfish, films and music are tangs, archives are pufferfish, code is a tetra, documents are clownfish, and other files are goldfish. From 1 GB, a file is a shark, and from 10 GB a whale. After a year without a change, only bones are left.
 - **Fat is growth.** What grew by 10 MB or more since the newest record from an earlier day is fatter and has the change next to its name, for example `+700.0 MB`. This works in your home folder and below it, once [`tortu record`](#what-made-it-grow) has saved a record.
+- **Murky water is a full disk.** From 75% on, the water gets murkier and the animals get slower. The line under the picture says how full the disk is. The water gets clear again as soon as there is more room, for example when you empty the Trash.
+
+![The same aquarium in murky green water. The line under it says that the disk is 98% full](docs/murky.png)
 
 | Key | What it does |
 | --- | --- |

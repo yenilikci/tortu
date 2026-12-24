@@ -245,7 +245,9 @@ fn legend(app: &App, is_list: bool, width: u16) -> Line<'static> {
     let growth = since.iter().map(|since| (sign, since.as_str()));
     let least = format!("under {}", format::size(LARGE_BYTES));
     let missing = app.past.iter().map(|_| ("missing", least.as_str()));
-    let picture = LEGEND.into_iter().filter(|_| !is_list);
+    let used = format!("{}% full", app.tank.used);
+    let murky = (app.tank.murk() > 0.0).then_some(("murky", used.as_str()));
+    let picture = murky.into_iter().chain(LEGEND).filter(|_| !is_list);
     let words = growth.chain(missing).chain(picture).collect();
     pairs(
         words,
@@ -443,6 +445,15 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// An app that knows what grew since a day.
+    fn since_a_day(entries: &[(&str, u64, u64)]) -> (App, TempDir) {
+        let (mut app, root) = app(entries);
+        let day = jiff::civil::date(2026, 12, 24);
+        let baseline = Baseline::new(root.path(), day, Record::default()).unwrap();
+        app.baseline = Some(baseline.into());
+        (app, root)
+    }
+
     #[test]
     fn explains_the_picture_and_the_keys() {
         let (app, _root) = app(&[("a.txt", 3_000_000, 0), ("b/", 1_000_000, 3)]);
@@ -510,11 +521,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tells_why_the_water_is_murky() {
+        let (mut app, _root) = since_a_day(&[]);
+        app.tank
+            .add([(Entry::example("b.zip", 90_000_000, 0), 60_000_000)]);
+
+        app.tank.used = 75;
+        assert!(!picture(&app, 80, 24)[22].contains("murky"));
+        app.tank.used = 93;
+        let expected =
+            " fat = grew since 2026-12-24  murky = 93% full  deeper = older  longer = larger";
+        assert_eq!(picture(&app, 80, 24)[22].trim_end(), expected);
+        app.shows_list = true;
+        assert!(!picture(&app, 80, 24)[22].contains("murky"), "no water");
+    }
+
+    #[test]
     fn tells_what_grew_and_since_when() {
-        let (mut app, root) = app(&[("a.txt", 3_000_000, 90)]);
-        let day = jiff::civil::date(2026, 12, 24);
-        let baseline = Baseline::new(root.path(), day, Record::default()).unwrap();
-        app.baseline = Some(baseline.into());
+        let (mut app, _root) = since_a_day(&[("a.txt", 3_000_000, 90)]);
         let rows = picture(&app, 100, 30);
         assert!(rows[28].starts_with(" deeper = older"), "{}", rows[28]);
 

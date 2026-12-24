@@ -40,6 +40,11 @@ const NAME_WIDTH: usize = 26;
 const PLANKTON: usize = 150;
 /// Seconds between two steps.
 const STEP: f32 = 0.06;
+/// From this percentage on, a fuller disk makes the water murkier.
+const CLEAR: u8 = 75;
+/// What makes the water murky, at the surface and at the floor. It is as bright
+/// as the water, so that everything else stays as easy to read.
+const MUD: [Rgb; 2] = [[158.0, 160.0, 98.0], [36.0, 38.0, 18.0]];
 /// The color of a fishing line.
 const LINE: Rgb = [236.0, 240.0, 244.0];
 /// The color of the sound that the sonar sends.
@@ -138,8 +143,9 @@ impl Swimmer {
         f32::midpoint(top, bottom) + (self.y - 0.5) * (bottom - top).max(0.0)
     }
 
-    /// Swims for one step. `danger` is the side where a shark is.
-    fn swim(&mut self, time: f32, now: SystemTime, danger: Option<f32>) {
+    /// Swims for one step. `danger` is the side where a shark is, and `murk`
+    /// makes every animal slower.
+    fn swim(&mut self, time: f32, now: SystemTime, danger: Option<f32>, murk: f32) {
         // Small fish of the same kind decide together, so they form a school.
         let mind = match self.species(now) {
             Species::Tetra => hash("school"),
@@ -158,7 +164,8 @@ impl Swimmer {
         // New entries are lively, and old ones barely move.
         let lively = [1.0, 0.75, 0.5, 0.18][usize::from(depth(&self.entry, now))];
         let hurry = if danger.is_some() { 2.4 } else { 1.0 };
-        let pace = (0.7 + 0.55 * wander(mind ^ 1, time * 0.4)) * lively * hurry;
+        let pace =
+            (0.7 + 0.55 * wander(mind ^ 1, time * 0.4)) * lively * hurry * (1.0 - 0.5 * murk);
         self.facing += (self.direction - self.facing) * 0.13;
         self.x = (self.x + self.facing * pace * 0.045 * STEP).clamp(0.0, 1.0);
 
@@ -207,6 +214,8 @@ pub(crate) struct Tank {
     others: HashMap<OsString, Swimmer>,
     /// Shows an earlier day, which looks like an old photograph.
     pub(crate) is_past: bool,
+    /// How much of the disk is in use, in percent. It is 0 if nobody knows.
+    pub(crate) used: u8,
     search: Option<Search>,
     found: Found,
     time: f32,
@@ -413,6 +422,7 @@ impl Tank {
         let (animals, species): (Vec<_>, Vec<_>) =
             animals.map(|(index, it)| (index, it.species(now))).unzip();
         let poses = self.poses(area, selected.filter(|it| animals.contains(it)), now);
+        let murk = self.murk();
         for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
             let place = animals.binary_search(&index).ok();
             // What nobody sees does not need to move.
@@ -446,7 +456,7 @@ impl Tank {
                     danger = Some(-across.signum());
                 }
             }
-            swimmer.swim(self.time, now, danger);
+            swimmer.swim(self.time, now, danger, murk);
         }
     }
 
@@ -464,9 +474,13 @@ impl Tank {
         let mut canvas = scenery.paint(area.width, area.height, self.time, colors);
         let count = count(area);
         let lines = self.lines(count, canvas.rows(), now);
+        let rows = canvas.rows();
+        if self.murk() > 0.0 {
+            canvas.recolor(|_, y, color| self.cloud(color, share_of_water(y, rows)));
+        }
         for column in (0..area.width).step_by(3) {
             for line in &lines[1..4] {
-                let water = scene::water(share_of_water(*line, canvas.rows()));
+                let water = self.water(share_of_water(*line, rows));
                 let color = mix(water, [220.0, 240.0, 250.0], 0.45);
                 canvas.symbol(column.into(), *line, '·', color);
             }
@@ -480,7 +494,7 @@ impl Tank {
             (Some(*index) == selected, it.echo.is_some(), Reverse(*index))
         });
         let named = self.named(area);
-        let size = (canvas.columns(), canvas.rows());
+        let size = (canvas.columns(), rows);
         let mut is_dark = false;
         let mut labels = Vec::new();
         for ((index, swimmer), pose) in animals {
@@ -489,8 +503,8 @@ impl Tank {
                 self.draw_sound(&mut canvas);
                 is_dark = true;
             }
-            let deep = share_of_water(pose.y, canvas.rows());
-            let water = scene::water(deep);
+            let deep = share_of_water(pose.y, rows);
+            let water = self.water(deep);
             // Water between the animal and the viewer.
             let blur = match (swimmer.echo, selected) {
                 _ if is_selected => 0.0,
@@ -498,7 +512,7 @@ impl Tank {
                 (Some(echo), _) if !echo.is_match => 0.5,
                 (Some(_), Some(_)) => 0.3,
                 (None, Some(_)) => 0.6,
-                (_, None) => 0.02 + 0.08 * deep,
+                (_, None) => 0.02 + 0.08 * deep + 0.22 * self.murk(),
             };
             let echo = 0.35
                 * swimmer
@@ -549,6 +563,23 @@ impl Tank {
         (0..names).chain(self.most_grown(count(area))).collect()
     }
 
+    /// How murky the water is, from 0 to 1.
+    pub(crate) fn murk(&self) -> f32 {
+        f32::from(self.used.saturating_sub(CLEAR)) / f32::from(100 - CLEAR)
+    }
+
+    /// The color of the water between the animals.
+    fn water(&self, depth: f32) -> Rgb {
+        self.cloud(scene::water(depth), depth)
+    }
+
+    /// A color behind the mud in the water.
+    fn cloud(&self, color: Rgb, depth: f32) -> Rgb {
+        let [top, bottom] = MUD;
+        let mud = mix(top, bottom, depth.clamp(0.0, 1.0).sqrt());
+        mix(color, mud, 0.7 * self.murk())
+    }
+
     /// Makes the water dark while the sonar is on, with its sound in it.
     fn draw_sound(&self, canvas: &mut Canvas) {
         if self.search.is_none() {
@@ -585,7 +616,7 @@ impl Tank {
             let glow = 0.5 + 0.5 * swimmer.phase.sin();
             let y = swimmer.row((0.5, 0.5), lines, now);
             let color = mix(
-                scene::water(share_of_water(y, canvas.rows())),
+                self.water(share_of_water(y, canvas.rows())),
                 [190.0, 255.0, 214.0],
                 0.35 + 0.5 * glow,
             );
@@ -829,6 +860,33 @@ mod tests {
             tank.swim(AREA, None, Entry::now());
             assert!((tank.swimmers[0].direction - direction).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn a_full_disk_makes_the_water_murky_and_the_animals_slow() {
+        let look = |used| {
+            let mut tank = tank(&[("archive.zip", 90_000_000, 0)]);
+            tank.used = used;
+            let mut buffer = Buffer::empty(AREA);
+            tank.draw(AREA, &mut buffer, None, Colors::All, Entry::now());
+            let [red, _, blue] = tank.water(0.5);
+            let mut way = 0.0;
+            for _ in 0..200 {
+                let before = tank.swimmers[0].x;
+                tank.swim(AREA, None, Entry::now());
+                way += (tank.swimmers[0].x - before).abs();
+            }
+            (blue - red, way, buffer)
+        };
+
+        let (clear, half, full) = (look(75), look(88), look(100));
+
+        assert_eq!(look(0), clear, "there is enough room");
+        assert!(clear.0 > half.0 && half.0 > full.0, "it is less blue");
+        let at = (60, 20);
+        assert_ne!(clear.2[at].bg, full.2[at].bg);
+        assert!(clear.1 > half.1 && half.1 > full.1, "it swims less far");
+        assert!(full.1 > 0.0, "it still swims");
     }
 
     #[test]

@@ -25,6 +25,13 @@ pub(crate) fn tell(home: &Path, history: &History) -> Option<String> {
     ))
 }
 
+/// How much of the disk with `folder` nobody can use any more, in percent.
+pub(crate) fn percent_used(folder: &Path) -> Option<u8> {
+    let disk = rustix::fs::statvfs(folder).ok()?;
+    let used = disk.f_blocks.saturating_sub(disk.f_bavail);
+    u8::try_from(used * 100 / disk.f_blocks.max(1)).ok()
+}
+
 /// How many bytes a day the totals grow. This is the median of the growth
 /// between every two days, so one large download does not change much.
 fn pace(totals: &[(Date, u64)]) -> Option<u64> {
@@ -95,6 +102,13 @@ mod tests {
         assert_eq!(pace_of(&up_and_down), None);
         assert_eq!(pace_of(&[(1, 100), (5, 90), (9, 80), (13, 70)]), None);
         assert_eq!(pace_of(&[(1, 100), (5, 100), (9, 100), (13, 100)]), None);
+    }
+
+    #[test]
+    fn reads_how_full_a_disk_is() {
+        let used = percent_used(&std::env::temp_dir());
+        assert!(used.is_some_and(|it| it <= 100), "{used:?}");
+        assert_eq!(percent_used(Path::new("/no/such/folder")), None);
     }
 
     #[test]
