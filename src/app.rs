@@ -1,6 +1,7 @@
 //! The interactive aquarium: keys, moving between folders, and the screen.
 
 use std::{
+    cmp::Reverse,
     env,
     ffi::OsString,
     fs,
@@ -23,6 +24,7 @@ use ratatui::{
 
 use crate::{
     basket::{Basket, Item, Refusal},
+    copies::{Copies, Groups},
     format,
     growth::Baseline,
     past::{Past, Records},
@@ -80,6 +82,8 @@ pub(crate) struct App {
     pub(crate) shows_list: bool,
     /// The search, while there is one. It goes with the user to other folders.
     pub(crate) sonar: Option<Sonar>,
+    /// The files with the same content, while the user looks for them.
+    pub(crate) copies: Option<Copies>,
     pub(crate) message: Option<String>,
     pub(crate) basket: Basket,
     /// The clean-up covers the aquarium while there is one.
@@ -95,6 +99,8 @@ pub(crate) struct Sonar {
     pub(crate) is_typing: bool,
     /// Every word is understood. Until then, the last search goes on.
     pub(crate) is_clear: bool,
+    /// The user looks for files with the same content.
+    pub(crate) needs_copies: bool,
 }
 
 /// The clean-up of what is in the basket.
@@ -130,6 +136,7 @@ impl App {
             selected: None,
             shows_list: false,
             sonar: None,
+            copies: None,
             message: None,
             basket: Basket::find(),
             cleanup: None,
@@ -141,6 +148,7 @@ impl App {
         let mut next = Instant::now();
         while !self.is_done {
             self.receive();
+            self.compare()?;
             let now = self.now();
             // The terminal shows the whole picture at once, and not half of it.
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
@@ -195,6 +203,27 @@ impl App {
             self.tank.add(entries);
             self.mark();
         }
+    }
+
+    /// Compares the files of the folder if the user looks for copies, and takes
+    /// what was found since the last call. It stops when the search ends.
+    fn compare(&mut self) -> io::Result<()> {
+        if !self.sonar.as_ref().is_some_and(|it| it.needs_copies) {
+            self.copies = None;
+            return Ok(());
+        }
+        let folder = &self.folder;
+        let copies = self.copies.as_ref();
+        let is_known = copies.is_some_and(|it| folder.starts_with(&it.folder));
+        if !is_known && !self.is_scanning && self.past.is_none() {
+            let large = self.tank.entries().flat_map(|entry| &entry.large);
+            let files = large.filter(|it| !it.is_dir).map(|it| it.path.clone());
+            self.copies = Some(Copies::start(folder, files.collect())?);
+        }
+        if self.copies.as_mut().is_some_and(Copies::receive) {
+            self.listen();
+        }
+        Ok(())
     }
 
     /// Shows which animals are in the basket.
@@ -295,8 +324,15 @@ impl App {
         let search = Search::parse(text, now);
         if let Some(sonar) = &mut self.sonar {
             sonar.is_clear = search.is_some();
+            if let Some(search) = &search {
+                sonar.needs_copies = search.needs_copies();
+            }
         }
-        if let Some(search) = search {
+        if let Some(mut search) = search {
+            // Nobody can read the files of an earlier day.
+            if let (Some(copies), None) = (&self.copies, &self.past) {
+                search.copies = Rc::clone(&copies.groups);
+            }
             self.tank.search(Some(search).filter(|it| !it.is_empty()));
         }
     }
@@ -306,7 +342,19 @@ impl App {
     fn cast_net(&mut self) {
         let (mut count, mut bytes, mut stayed) = (0, 0, Vec::new());
         let fits = |it: &&Swimmer| !it.is_hooked && it.echo.is_some_and(|echo| echo.is_match);
-        for Swimmer { entry, .. } in self.tank.swimmers().iter().filter(fits).take(NET) {
+        let mut found: Vec<_> = self.tank.swimmers().iter().filter(fits).collect();
+        let copies = self.copies.as_ref().map(|it| &it.groups);
+        if copies.is_some() {
+            // The last copy stays, and a copy often has a longer name, such as
+            // `film (1).mp4`.
+            found.sort_by_key(|it| Reverse(it.entry.name.len()));
+        }
+        for Swimmer { entry, .. } in found.into_iter().take(NET) {
+            let path = self.folder.join(&entry.name);
+            let is_last = |it: &Rc<Groups>| it.others(&path).iter().all(|it| self.basket.holds(it));
+            if copies.is_some_and(is_last) {
+                continue;
+            }
             match self.basket.toggle(&self.folder, entry) {
                 Ok(()) => (count, bytes) = (count + 1, bytes + entry.bytes),
                 Err(refusal) => stayed.push(refusal),
@@ -319,6 +367,15 @@ impl App {
                 format::items(count),
                 format::items(stayed.len())
             ),
+            None if count == 0 && self.copies.is_some() => {
+                let is_comparing = self.copies.as_ref().is_some_and(|it| it.percent.is_some());
+                let reason = if is_comparing {
+                    "The files are still being compared."
+                } else {
+                    "The last copy of a file stays."
+                };
+                format!("The net is empty. {reason}")
+            }
             None if count == 0 => {
                 "The net is empty. It takes what the sonar finds in this folder: press /".into()
             }
@@ -365,7 +422,12 @@ impl App {
             return;
         };
         match result {
-            Ok(()) => report.moved.push(item),
+            Ok(()) => {
+                if let Some(copies) = &mut self.copies {
+                    copies.forget(&item.path);
+                }
+                report.moved.push(item);
+            }
             Err(refusal) => report.stayed.push((item, refusal)),
         }
         if self.basket.items().is_empty() {
@@ -497,6 +559,7 @@ impl App {
                 self.selected = selected;
                 self.shows_list = before.shows_list;
                 self.sonar = before.sonar;
+                self.copies = before.copies;
                 self.basket = before.basket;
                 self.cleanup = before.cleanup;
                 self.listen();
@@ -718,6 +781,78 @@ mod tests {
         }
         press(&mut app, &[KeyCode::Esc, KeyCode::Up]);
         assert_eq!(selected(&app), Some("small"));
+    }
+
+    #[test]
+    fn finds_copies_and_leaves_one_of_each() {
+        let (mut app, _root) = sample();
+        let folder = app.folder.clone();
+        let one = vec![7; 11_000_000];
+        for name in ["film.mp4", "film (1).mp4", "large/film.mp4", "small"] {
+            fs::write(folder.join(name), &one).unwrap();
+        }
+        fs::write(
+            folder.join("other"),
+            [vec![7; 10_999_999], vec![8]].concat(),
+        )
+        .unwrap();
+        app.go(&folder, None);
+        write(&mut app, "/=");
+        app.compare().unwrap();
+        assert!(app.copies.is_none(), "it waits for the scan");
+        wait(&mut app);
+        app.compare().unwrap();
+        app.copies.as_mut().unwrap().percent = Some(0);
+        app.tank.search(Search::parse("=", Entry::now()));
+        app.cast_net();
+        assert!(message(&app).ends_with("The files are still being compared."));
+        compare(&mut app);
+        app.listen();
+        press(&mut app, &[KeyCode::Enter]);
+        let found = app.tank.found().unwrap();
+        assert_eq!((found.count, found.inside), (3, 1));
+
+        // Every file but the one with the shortest name.
+        fs::remove_file(folder.join("large/film.mp4")).unwrap();
+        app.copies = None;
+        app.go(&folder, None);
+        wait(&mut app);
+        compare(&mut app);
+        write(&mut app, "n");
+        assert!(message(&app).starts_with("The net caught 2 items, "));
+        assert!(!app.basket.holds(&folder.join("small")));
+        write(&mut app, "n");
+        assert!(message(&app).ends_with("The last copy of a file stays."));
+
+        assert_eq!(clean_up(&mut app), Some((2, 0)));
+        assert_eq!(app.tank.found().unwrap().count, 0, "there is only one left");
+        press(&mut app, &[KeyCode::Enter, KeyCode::Esc]);
+        app.compare().unwrap();
+        assert!(app.copies.is_none(), "it ends with the search");
+    }
+
+    #[test]
+    fn does_not_compare_files_of_an_earlier_day() {
+        let (mut app, home, _root) = with_records(&[(2, "90000000\t\n50000000\tb\n")]);
+        press(&mut app, &[KeyCode::Left]);
+        write(&mut app, "/=");
+        app.compare().unwrap();
+        assert!(app.copies.is_none());
+
+        let mut copies = Copies::start(&home, Vec::new()).unwrap();
+        copies.receive();
+        app.copies = Some(copies);
+        app.listen();
+        assert_eq!(app.tank.found().unwrap().count, 0);
+    }
+
+    /// Lets the comparison run to its end.
+    fn compare(app: &mut App) {
+        app.compare().unwrap();
+        while app.copies.as_ref().is_some_and(|it| it.percent.is_some()) {
+            app.compare().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Presses a key for every letter.

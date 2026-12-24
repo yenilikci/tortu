@@ -60,10 +60,15 @@ Press `/` and write what you look for. The sonar shows it while you write: what 
 | `>500mb` or `<1.5gb` | A size, in `b`, `kb`, `mb`, `gb` or `tb` |
 | `>1y` or `<7d` | The time since the last change, in `d`, `w`, `mo` or `y` |
 | `/` | Folders, because their names end with it |
+| `=` | Files of 10 MB or more that have a copy somewhere in this folder |
 
 The sonar also hears what is inside folders, if it takes 10 MB or more. Such a folder is half as bright and says how much is in it. Open it, and the search goes with you.
 
 `Enter` ends the writing. After that, `Tab` selects only what was found, `L` lists only that, and `N` puts it into the basket, up to 200 entries at once. What is inside folders stays out of the basket until you open them. Nothing moves before you say yes.
+
+For `=`, tortu reads the files that have the same length and compares every byte, on another thread. The first line shows how much is done. Select a file to see where its copy is. `N` always leaves one copy of each file, and takes the ones with the longest names first, such as `film (1).mp4`. Files that are only in the cloud are left out, so nothing is downloaded. Only the files of today can be compared.
+
+On APFS, a copy that was made in the Finder can share its space with the first file. Then you get less space back than its size.
 
 ### Clean up
 

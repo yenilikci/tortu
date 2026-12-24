@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `tortu [folder]` shows a folder as an aquarium. Depth is age, length is size, and each kind of file is another animal. The keys select an entry, open folders and switch to a list. What grew since the last record is fatter and shows by how much.
 - A clean-up in the aquarium: `Space` puts an entry into the basket, and `T` shows the basket and moves it to the Trash after a yes. What changed after the scan, what tortu cannot read and what another program needs stays where it is.
 - A search in the aquarium: `/` finds entries by name, size and age, for example `>500mb >1y .mp4`, also inside folders. `N` puts what it found into the basket.
+- `=` in the search finds files of 10 MB or more with the same content. `N` leaves one copy of each.
 - Earlier days in the aquarium: the left and right arrows, or `[` and `]`, show the home folder as the records tell it. What is there on both days stays in its place and changes its size.
 - A forecast of when the disk is full, from the growth of the last 30 days. `tortu record` and `tortu summary` show it, and the right arrow does in the aquarium of today.
 - `tortu scan` lists the entries of a folder by the space they take on disk.

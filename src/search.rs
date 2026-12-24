@@ -1,13 +1,14 @@
 //! The sonar: finds entries by their name, size and age.
 //!
 //! A search is a few words, and an entry has to fit all of them: `>500mb` is a
-//! size, `>1y` is an age, and every other word is a part of the name.
+//! size, `>1y` is an age, `=` is a file with a copy, and every other word is a
+//! part of the name.
 
-use std::{ffi::OsStr, time::SystemTime};
+use std::{ffi::OsStr, path::PathBuf, rc::Rc, time::SystemTime};
 
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-use crate::{format, scan::Entry};
+use crate::{copies::Groups, format, scan::Entry};
 
 /// The units of a size, in bytes.
 const SIZES: [(&str, u64); 5] = [
@@ -26,6 +27,8 @@ pub(crate) struct Search {
     rules: Vec<Rule>,
     /// The time that the ages count from.
     now: SystemTime,
+    /// The files that have a copy.
+    pub(crate) copies: Rc<Groups>,
 }
 
 #[derive(Debug)]
@@ -35,6 +38,8 @@ enum Rule {
     Size(Limit),
     /// In days.
     Age(Limit),
+    /// Another file has the same content.
+    Copy,
 }
 
 #[derive(Debug)]
@@ -64,7 +69,16 @@ impl Search {
     /// clear.
     pub(crate) fn parse(text: &str, now: SystemTime) -> Option<Self> {
         let rules = text.split_whitespace().map(rule).collect::<Option<_>>()?;
-        Some(Self { rules, now })
+        Some(Self {
+            rules,
+            now,
+            copies: Rc::default(),
+        })
+    }
+
+    /// Whether somebody has to compare the files for this search.
+    pub(crate) fn needs_copies(&self) -> bool {
+        self.rules.iter().any(|rule| matches!(rule, Rule::Copy))
     }
 
     /// Without any words, there is nothing to look for.
@@ -79,22 +93,32 @@ impl Search {
         let own = entry.large.iter().map(|it| &it.path).min();
         let inside = entry.large.iter().filter(|it| {
             let name = it.path.file_name().unwrap_or_default();
-            Some(&it.path) != own && self.fits(name, it.is_dir, it.bytes, it.modified)
+            let path = Some(&it.path);
+            path != own && self.fits(path, name, it.is_dir, it.bytes, it.modified)
         });
         let echo = Echo {
-            is_match: self.fits(&entry.name, entry.is_dir, entry.bytes, entry.modified),
+            is_match: self.fits(own, &entry.name, entry.is_dir, entry.bytes, entry.modified),
             inside: inside.count(),
         };
         (echo.is_match || echo.inside > 0).then_some(echo)
     }
 
-    fn fits(&self, name: &OsStr, is_dir: bool, bytes: u64, modified: Option<SystemTime>) -> bool {
+    /// `path` is known only for what is large.
+    fn fits(
+        &self,
+        path: Option<&PathBuf>,
+        name: &OsStr,
+        is_dir: bool,
+        bytes: u64,
+        modified: Option<SystemTime>,
+    ) -> bool {
         self.rules.iter().all(|rule| match rule {
             Rule::Name(part) => fold(&format::title(name, is_dir)).contains(part),
             Rule::Size(limit) => limit.fits(bytes),
             Rule::Age(limit) => {
                 format::days_since(modified, self.now).is_some_and(|days| limit.fits(days))
             }
+            Rule::Copy => path.is_some_and(|path| self.copies.has(path)),
         })
     }
 }
@@ -106,6 +130,7 @@ fn rule(word: &str) -> Option<Rule> {
     let (is_least, amount) = match (word.strip_prefix('>'), word.strip_prefix('<')) {
         (Some(amount), _) => (true, amount),
         (_, Some(amount)) => (false, amount),
+        _ if word == "=" => return Some(Rule::Copy),
         _ => return Some(Rule::Name(word)),
     };
     let (digits, unit) = amount.split_at(amount.find(char::is_alphabetic)?);
@@ -210,6 +235,15 @@ mod tests {
         for text in ["<1y", ">1y"] {
             assert_eq!(search(text).echo(&entry), None, "nobody knows its age");
         }
+    }
+
+    #[test]
+    fn needs_copies_only_for_its_sign() {
+        assert!(search("a =").needs_copies());
+        assert!(!search("a=b").needs_copies());
+        let mut entry = Entry::example("a", MB, 0);
+        entry.large = vec![Large::example("/home/a", MB)];
+        assert_eq!(search("=").echo(&entry), None, "nothing is compared yet");
     }
 
     #[test]

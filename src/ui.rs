@@ -1,6 +1,6 @@
 //! The text around the aquarium, and the same entries as a list.
 
-use std::{env, time::SystemTime};
+use std::{env, path::Path, time::SystemTime};
 
 use jiff::civil::Date;
 use ratatui::{
@@ -65,13 +65,14 @@ const SONAR_KEYS: [(&str, &str); 9] = [
 /// Not on an earlier day.
 const NET: (&str, &str) = ("N", "pick all");
 /// What the user can write, while the sonar waits for it.
-const WORDS: [(&str, &str); 6] = [
+const WORDS: [(&str, &str); 7] = [
     ("Enter", "done"),
     ("Esc", "end"),
     (">500mb", "larger"),
     (">1y", "older"),
     ("<7d", "newer"),
     (".mp4", "name"),
+    ("=", "copies"),
 ];
 
 /// How to read the picture, while no entry is selected.
@@ -161,10 +162,17 @@ fn sonar_line(sonar: &Sonar, app: &App) -> Line<'static> {
             ));
         }
         None => spans.push(Span::raw("  a part of a name, a size or an age")),
+        _ if sonar.needs_copies && app.past.is_some() => {
+            spans.push(Span::raw("  only the files of today can be compared"));
+        }
         Some(found) if found.count == 0 && found.inside == 0 => {
             let least = format::size(LARGE_BYTES);
-            let text = format!("  nothing here, and nothing of {least} or more inside folders");
-            spans.push(Span::raw(text));
+            let is_done = app.copies.as_ref().is_some_and(|it| it.percent.is_none());
+            spans.push(Span::raw(match sonar.needs_copies {
+                true if is_done => format!("  no copies of {least} or more"),
+                true => "  nothing yet".into(),
+                false => format!("  nothing here, and nothing of {least} or more inside folders"),
+            }));
         }
         Some(found) => {
             spans.push(Span::raw(format!("  {}", format::items(found.count))));
@@ -204,6 +212,10 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if !app.skipped.is_empty() {
         let count = app.skipped.len();
         facts.push(Span::raw(format!(" {count} not counted ")));
+    }
+    if let Some(percent) = app.copies.as_ref().and_then(|it| it.percent) {
+        let text = format!(" comparing {percent}% ");
+        facts.push(Span::styled(text, colors.selected()));
     }
     if app.is_scanning {
         facts.push(Span::styled(" scanning... ", colors.selected()));
@@ -295,9 +307,10 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         _ => String::new(),
     };
     let inside = tank::inside(swimmer).map(|it| format!("  {it}"));
+    let path = app.folder.join(&entry.name);
     let hint = match app.past {
         Some(_) => None,
-        None => app.basket.hint(&app.folder.join(&entry.name), entry),
+        None => same(app, &path).or_else(|| app.basket.hint(&path, entry)),
     };
     let meaning = hint.unwrap_or_else(|| tank::species(entry, now).meaning().into());
     Line::from(vec![
@@ -309,6 +322,17 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         Span::styled(format!("  {}", age(entry, now)), colors.strong()),
         Span::raw(format!("  {meaning}")),
     ])
+}
+
+/// Where the copies of a file are, if it has any.
+fn same(app: &App, path: &Path) -> Option<String> {
+    let others = app.copies.as_ref()?.groups.others(path);
+    let first = format::folder(others.first()?, env::home_dir().as_deref());
+    let more = match others.len() - 1 {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!("same as {}{more}", format::shorten(&first, 40)))
 }
 
 fn age(entry: &Entry, now: SystemTime) -> String {
@@ -389,6 +413,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
+        copies::Copies,
         growth::Baseline,
         history::Record,
         past, report,
@@ -563,6 +588,7 @@ pub(crate) mod tests {
                 text: text.into(),
                 is_typing,
                 is_clear: search.is_some(),
+                needs_copies: text == "=",
             });
             app.tank.search(search.filter(|it| !it.is_empty()));
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -596,6 +622,8 @@ pub(crate) mod tests {
             " / >5   a size is like 500mb, an age like 30d, 6mo or 1y"
         );
 
+        assert_eq!(look("=", true).0, " / =   nothing yet");
+
         look(".mp4", false);
         app.shows_list = true;
         app.selected = Some("a.mp4".into());
@@ -613,6 +641,48 @@ pub(crate) mod tests {
             facts.starts_with(" films/   90.0 MB  1 found inside  94%"),
             "{facts}"
         );
+    }
+
+    #[test]
+    fn tells_where_the_copies_are() {
+        let (mut app, root) = app(&[("a", 3_000_000, 0)]);
+        let folder = app.folder.clone();
+        let files = ["a", "b", "c"].map(|name| folder.join(name));
+        for file in &files {
+            std::fs::write(file, vec![7; 9000]).unwrap();
+        }
+        app.sonar = Some(Sonar {
+            text: "=".into(),
+            is_clear: true,
+            needs_copies: true,
+            ..Sonar::default()
+        });
+        app.tank.search(Search::parse("=", Entry::now()));
+        app.copies = Copies::start(&folder, files.into()).ok();
+        let rows = picture(&app, 100, 30);
+        assert!(rows[0].contains(" comparing 0% "), "{}", rows[0]);
+        while app.copies.as_ref().unwrap().percent.is_some() {
+            app.copies.as_mut().unwrap().receive();
+        }
+
+        let rows = picture(&app, 100, 30);
+        assert_eq!(rows[28].trim_end(), " / =   no copies of 10.0 MB or more");
+        app.selected = Some("a".into());
+        let width = 300;
+        let facts = &picture(&app, width, 30)[28];
+        assert!(facts.contains("  same as "), "{facts}");
+        assert!(facts.trim_end().ends_with("/b and 1 more"), "{facts}");
+        app.copies.as_mut().unwrap().forget(&folder.join("c"));
+        let facts = &picture(&app, width, 30)[28];
+        assert!(facts.trim_end().ends_with("/b"), "{facts}");
+
+        let (records, home, _other) = past::tests::records(&[(2, "90000000\t\n")]);
+        app.past = records.before(report::today()).unwrap();
+        (app.folder, app.selected) = (home, None);
+        let line = &picture(&app, 100, 30)[28];
+        let expected = " / =   only the files of today can be compared";
+        assert_eq!(line.trim_end(), expected);
+        drop(root);
     }
 
     #[test]
