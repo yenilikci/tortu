@@ -23,7 +23,8 @@ use crate::{
     theme::Colors,
 };
 
-/// How many of the largest entries are animals. The rest is plankton.
+/// How many of the largest entries are animals. The rest is plankton, which
+/// turns into an animal while it is selected.
 pub(crate) const ANIMALS: usize = 40;
 /// The longest name next to an animal.
 const NAME_WIDTH: usize = 26;
@@ -73,6 +74,11 @@ impl Swimmer {
 
     fn species(&self, now: SystemTime) -> Species {
         species(&self.entry, now)
+    }
+
+    /// How much water an animal of its kind and length takes.
+    fn bulk(&self, now: SystemTime) -> f32 {
+        animal::length(&self.entry).powi(2) * self.species(now).half_height()
     }
 
     /// The row of its middle, which has to have this much room over and under
@@ -147,13 +153,11 @@ impl Tank {
         self.swimmers.iter().map(|swimmer| &swimmer.entry)
     }
 
-    /// The largest entries, each with its length and its share of the length
-    /// that is half of its height.
-    fn animals(&self, now: SystemTime) -> impl Iterator<Item = (&Swimmer, f32, f32)> {
-        self.swimmers.iter().take(ANIMALS).map(move |it| {
-            let high = it.species(now).half_height();
-            (it, animal::length(&it.entry), high)
-        })
+    /// The entries that are animals, each with its index: the largest ones,
+    /// and the selected one also if it is plankton otherwise.
+    fn animals(&self, selected: Option<usize>) -> impl Iterator<Item = (usize, &Swimmer)> {
+        let swimmers = self.swimmers.iter().enumerate();
+        swimmers.filter(move |(index, _)| *index < ANIMALS || Some(*index) == selected)
     }
 
     /// Divides the water into the depths. Most folders are of about one age, so
@@ -162,8 +166,8 @@ impl Tank {
         let water = scene::floor(rows) - SURFACE;
         // Not 0, so that an empty tank is divided too.
         let mut full = [1.0; 4];
-        for (it, length, high) in self.animals(now) {
-            full[usize::from(depth(&it.entry, now))] += length * length * high;
+        for (_, it) in self.animals(None) {
+            full[usize::from(depth(&it.entry, now))] += it.bulk(now);
         }
         let total: f32 = full.iter().sum();
         // Every depth has a line and at least two rows for an animal.
@@ -182,20 +186,18 @@ impl Tank {
         let (columns, rows) = (f32::from(area.width), f32::from(area.height));
         let (floor, lines) = (scene::floor(rows), self.lines(rows, now));
         // The more animals there are, the smaller all of them become.
-        let full: f32 = self
-            .animals(now)
-            .map(|(_, length, high)| length * length * high)
-            .sum();
+        let full: f32 = self.animals(None).map(|(_, it)| it.bulk(now)).sum();
         let size = (0.3 * columns * (floor - SURFACE) / full.max(1.0))
             .sqrt()
             .clamp(0.4, 1.5);
         let mut poses = Vec::new();
-        for (index, (it, length, high)) in self.animals(now).enumerate() {
+        for (index, it) in self.animals(selected) {
             // A pufferfish shows that there is more inside.
             let is_puffed = Some(index) == selected && it.species(now) == Species::Pufferfish;
             let size = if is_puffed { size * 1.25 } else { size };
-            let length = (length * size).max(3.0).min(columns * 0.4);
-            let high = length * high / 2.0;
+            let length = animal::length(&it.entry) * size;
+            let length = length.max(3.0).min(columns * 0.4);
+            let high = length * it.species(now).half_height() / 2.0;
             // With a row for the name, which is easy to match when it is under
             // the animal.
             let y = it.row((high, high + 1.0), &lines, now);
@@ -213,7 +215,8 @@ impl Tank {
     /// Moves every animal but the selected one, which waits to be read.
     pub(crate) fn swim(&mut self, area: Rect, selected: Option<usize>, now: SystemTime) {
         self.time += STEP;
-        let poses = self.poses(area, selected, now);
+        // Nobody makes room for plankton, also while it is selected.
+        let poses = self.poses(area, selected.filter(|it| *it < ANIMALS), now);
         let species: Vec<_> = self.swimmers.iter().map(|it| it.species(now)).collect();
         for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
             if Some(index) == selected {
@@ -265,17 +268,17 @@ impl Tank {
                 canvas.symbol(column.into(), *line, '·', color);
             }
         }
-        self.draw_plankton(&mut canvas, &lines, now);
+        self.draw_plankton(&mut canvas, selected, &lines, now);
 
         // The largest are drawn last, and the selected one after them, so they
         // are never hidden.
-        let animals = self.swimmers.iter().enumerate().take(ANIMALS).rev();
-        let (front, back): (Vec<_>, Vec<_>) =
-            animals.partition(|(index, _)| Some(*index) == selected);
+        let (front, back): (Vec<_>, Vec<_>) = self
+            .animals(selected)
+            .zip(&poses)
+            .partition(|((index, _), _)| Some(*index) == selected);
         let mut labels = Vec::new();
-        for (index, swimmer) in back.into_iter().chain(front) {
+        for ((index, swimmer), pose) in back.into_iter().rev().chain(front) {
             let is_selected = Some(index) == selected;
-            let pose = &poses[index];
             let deep = share_of_water(pose.y, canvas.rows());
             let water = scene::water(deep);
             // Water between the animal and the viewer.
@@ -340,8 +343,18 @@ impl Tank {
         }
     }
 
-    fn draw_plankton(&self, canvas: &mut Canvas, lines: &Lines, now: SystemTime) {
-        for swimmer in self.swimmers.iter().skip(ANIMALS).take(PLANKTON) {
+    fn draw_plankton(
+        &self,
+        canvas: &mut Canvas,
+        selected: Option<usize>,
+        lines: &Lines,
+        now: SystemTime,
+    ) {
+        let plankton = self.swimmers.iter().enumerate();
+        for (index, swimmer) in plankton.skip(ANIMALS).take(PLANKTON) {
+            if Some(index) == selected {
+                continue;
+            }
             let glow = 0.5 + 0.5 * swimmer.phase.sin();
             let y = swimmer.row((0.5, 0.5), lines, now);
             let color = mix(
@@ -629,6 +642,27 @@ mod tests {
         );
         let picture = picture(&tank, AREA, Some(30), Colors::All);
         assert!(row_of(&picture, "file-30").is_some());
+    }
+
+    #[test]
+    fn plankton_is_an_animal_with_a_name_while_it_is_selected() {
+        let mut tank = tank(&[]);
+        for index in 0..300_u16 {
+            let bytes = 90_000_000 - u64::from(index) * 1000;
+            tank.add(Entry::example(&format!("file-{index}"), bytes, 5));
+        }
+        let place = |selected| {
+            let poses = tank.poses(AREA, selected, Entry::now());
+            poses.iter().map(|it| (it.x, it.y)).collect::<Vec<_>>()
+        };
+
+        for selected in [ANIMALS, ANIMALS + 9, ANIMALS + PLANKTON + 9] {
+            let picture = picture(&tank, AREA, Some(selected), Colors::All);
+            assert!(row_of(&picture, &format!(" file-{selected} ")).is_some());
+            let (others, animal) = (place(None), place(Some(selected)));
+            assert_eq!(animal.len(), ANIMALS + 1);
+            assert_eq!(animal[..ANIMALS], others, "the others stay in place");
+        }
     }
 
     #[test]
