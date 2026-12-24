@@ -5,7 +5,7 @@
 //! length the size. Turtles are folders, which carry what is inside. A fat
 //! animal grew since the last record.
 
-use std::{cmp::Reverse, f32::consts::TAU, time::SystemTime};
+use std::{cell::RefCell, cmp::Reverse, f32::consts::TAU, time::SystemTime};
 
 use ratatui::{
     buffer::Buffer,
@@ -20,7 +20,7 @@ use crate::{
     format,
     noise::{hash, share, wander},
     scan::Entry,
-    scene::{self, SURFACE},
+    scene::{self, SURFACE, Scenery},
     theme::Colors,
 };
 
@@ -158,15 +158,28 @@ impl Swimmer {
 pub(crate) struct Tank {
     /// Sorted, largest first.
     swimmers: Vec<Swimmer>,
+    /// The size of all entries.
+    bytes: u64,
+    has_growth: bool,
     time: f32,
+    scenery: RefCell<Scenery>,
 }
 
 impl Tank {
-    /// `grown` is how many bytes the entry grew since the last record.
-    pub(crate) fn add(&mut self, entry: Entry, grown: u64) {
-        let bytes = entry.bytes;
-        let place = self.swimmers.partition_point(|it| it.entry.bytes >= bytes);
-        self.swimmers.insert(place, Swimmer::new(entry, grown));
+    /// Adds entries, and how many bytes each of them grew since the last record.
+    pub(crate) fn add(&mut self, entries: impl IntoIterator<Item = (Entry, u64)>) {
+        for (entry, grown) in entries {
+            self.bytes += entry.bytes;
+            self.has_growth |= grown > 0;
+            self.swimmers.push(Swimmer::new(entry, grown));
+        }
+        // Once for all of them, because a folder can have a million entries.
+        self.swimmers.sort_by_key(|it| Reverse(it.entry.bytes));
+    }
+
+    /// The size of all entries.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// The entries and how they swim, largest first.
@@ -188,12 +201,12 @@ impl Tank {
 
     /// Whether an entry grew since the last record.
     pub(crate) fn has_growth(&self) -> bool {
-        self.swimmers.iter().any(|it| it.grown > 0)
+        self.has_growth
     }
 
     /// The animals that grew most, as indexes.
-    fn most_grown(&self) -> Vec<usize> {
-        let grown = self.animals(None).filter(|(_, it)| it.grown > 0);
+    fn most_grown(&self, count: usize) -> Vec<usize> {
+        let grown = self.animals(count, None).filter(|(_, it)| it.grown > 0);
         let mut grown: Vec<_> = grown
             .map(|(index, it)| (Reverse(it.grown), index))
             .collect();
@@ -205,20 +218,26 @@ impl Tank {
             .collect()
     }
 
-    /// The entries that are animals, each with its index: the largest ones,
-    /// and the selected one also if it is plankton otherwise.
-    fn animals(&self, selected: Option<usize>) -> impl Iterator<Item = (usize, &Swimmer)> {
-        let swimmers = self.swimmers.iter().enumerate();
-        swimmers.filter(move |(index, _)| *index < ANIMALS || Some(*index) == selected)
+    /// The entries that are animals, each with its index: the `count` largest
+    /// ones, and the selected one also if it is plankton otherwise.
+    fn animals(
+        &self,
+        count: usize,
+        selected: Option<usize>,
+    ) -> impl Iterator<Item = (usize, &Swimmer)> {
+        let largest = 0..count.min(self.swimmers.len());
+        let selected = selected.filter(|index| *index >= count);
+        let animals = largest.chain(selected);
+        animals.filter_map(|index| Some((index, self.swimmers.get(index)?)))
     }
 
     /// Divides the water into the depths. Most folders are of about one age, so
     /// a depth gets more room when more or larger animals are in it.
-    fn lines(&self, rows: f32, now: SystemTime) -> Lines {
+    fn lines(&self, count: usize, rows: f32, now: SystemTime) -> Lines {
         let water = scene::floor(rows) - SURFACE;
         // Not 0, so that an empty tank is divided too.
         let mut full = [1.0; 4];
-        for (_, it) in self.animals(None) {
+        for (_, it) in self.animals(count, None) {
             full[usize::from(depth(&it.entry, now))] += it.bulk(now);
         }
         let total: f32 = full.iter().sum();
@@ -236,14 +255,16 @@ impl Tank {
     /// Finds the place and the size of every animal in a window.
     fn poses(&self, area: Rect, selected: Option<usize>, now: SystemTime) -> Vec<Pose> {
         let (columns, rows) = (f32::from(area.width), f32::from(area.height));
-        let (floor, lines) = (scene::floor(rows), self.lines(rows, now));
+        let count = ANIMALS;
+        let (floor, lines) = (scene::floor(rows), self.lines(count, rows, now));
         // The more animals there are, the smaller all of them become.
-        let full: f32 = self.animals(None).map(|(_, it)| it.bulk(now)).sum();
+        let animals = self.animals(count, None);
+        let full: f32 = animals.map(|(_, it)| it.bulk(now)).sum();
         let size = (0.3 * columns * (floor - SURFACE) / full.max(1.0))
             .sqrt()
             .clamp(0.4, 1.5);
         let mut poses = Vec::new();
-        for (index, it) in self.animals(selected) {
+        for (index, it) in self.animals(count, selected) {
             // A pufferfish shows that there is more inside.
             let is_puffed = Some(index) == selected && it.species(now) == Species::Pufferfish;
             let size = if is_puffed { size * 1.25 } else { size };
@@ -272,9 +293,15 @@ impl Tank {
     pub(crate) fn swim(&mut self, area: Rect, selected: Option<usize>, now: SystemTime) {
         self.time += STEP;
         // Nobody makes room for plankton, also while it is selected.
-        let poses = self.poses(area, selected.filter(|it| *it < ANIMALS), now);
-        let species: Vec<_> = self.swimmers.iter().map(|it| it.species(now)).collect();
+        let count = ANIMALS;
+        let poses = self.poses(area, selected.filter(|it| *it < count), now);
+        let animals = self.animals(count, None);
+        let species: Vec<_> = animals.map(|(_, it)| it.species(now)).collect();
         for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
+            // What nobody sees does not need to move.
+            if index >= count + PLANKTON && Some(index) != selected {
+                continue;
+            }
             if Some(index) == selected || swimmer.is_hooked {
                 swimmer.rest();
                 continue;
@@ -283,10 +310,12 @@ impl Tank {
             // The larger animals come first, and the smaller ones make room.
             // Plankton has no pose, so it goes where it wants.
             for (other, kind) in poses.iter().zip(&species).take(index) {
-                let Some(pose) = poses.get(index) else { break };
+                let (Some(pose), Some(own)) = (poses.get(index), species.get(index)) else {
+                    break;
+                };
                 let (across, down) = (pose.x - other.x, pose.y - other.y);
                 let wide = f32::midpoint(pose.length, other.length);
-                let high = pose.high(species[index]) + other.high(*kind);
+                let high = pose.high(*own) + other.high(*kind);
                 let near = 1.0 - across.abs() / wide;
                 if near > 0.0 && down.abs() < high + 0.5 {
                     swimmer.avoid((across, down), near + 0.3);
@@ -314,8 +343,10 @@ impl Tank {
         now: SystemTime,
     ) {
         let poses = self.poses(area, selected, now);
-        let mut canvas = scene::paint(area.width, area.height, self.time, colors);
-        let lines = self.lines(canvas.rows(), now);
+        let mut scenery = self.scenery.borrow_mut();
+        let mut canvas = scenery.paint(area.width, area.height, self.time, colors);
+        let count = ANIMALS;
+        let lines = self.lines(count, canvas.rows(), now);
         for column in (0..area.width).step_by(3) {
             for line in &lines[1..4] {
                 let water = scene::water(share_of_water(*line, canvas.rows()));
@@ -323,15 +354,15 @@ impl Tank {
                 canvas.symbol(column.into(), *line, '·', color);
             }
         }
-        self.draw_plankton(&mut canvas, selected, &lines, now);
+        self.draw_plankton(&mut canvas, (count, selected), &lines, now);
 
         // The largest are drawn last, and the selected one after them, so they
         // are never hidden.
         let (front, back): (Vec<_>, Vec<_>) = self
-            .animals(selected)
+            .animals(count, selected)
             .zip(&poses)
             .partition(|((index, _), _)| Some(*index) == selected);
-        let grown = self.most_grown();
+        let grown = self.most_grown(count);
         let mut labels = Vec::new();
         for ((index, swimmer), pose) in back.into_iter().rev().chain(front) {
             let is_selected = Some(index) == selected;
@@ -405,12 +436,12 @@ impl Tank {
     fn draw_plankton(
         &self,
         canvas: &mut Canvas,
-        selected: Option<usize>,
+        (count, selected): (usize, Option<usize>),
         lines: &Lines,
         now: SystemTime,
     ) {
         let plankton = self.swimmers.iter().enumerate();
-        for (index, swimmer) in plankton.skip(ANIMALS).take(PLANKTON) {
+        for (index, swimmer) in plankton.skip(count).take(PLANKTON) {
             if Some(index) == selected {
                 continue;
             }
@@ -494,9 +525,9 @@ mod tests {
 
     fn tank(entries: &[(&str, u64, u64)]) -> Tank {
         let mut tank = Tank::default();
-        for (name, bytes, days) in entries {
-            tank.add(Entry::example(name, *bytes, *days), 0);
-        }
+        let example =
+            |(name, bytes, days): &(&str, u64, u64)| (Entry::example(name, *bytes, *days), 0);
+        tank.add(entries.iter().map(example));
         tank
     }
 
@@ -515,10 +546,12 @@ mod tests {
 
     #[test]
     fn sorts_the_largest_first() {
-        let tank = tank(&[("b", 2, 0), ("c", 3, 0), ("a", 1, 0)]);
+        let mut tank = tank(&[("b", 2, 0), ("d", 4, 0), ("a", 1, 0)]);
+        tank.add([(Entry::example("c", 3, 0), 0)]);
 
         let names: Vec<_> = tank.entries().map(|entry| entry.name.clone()).collect();
-        assert_eq!(names, ["c", "b", "a"]);
+        assert_eq!(names, ["d", "c", "b", "a"]);
+        assert_eq!(tank.bytes(), 10);
     }
 
     #[test]
@@ -661,7 +694,7 @@ mod tests {
     #[test]
     fn a_depth_with_more_animals_has_more_room() {
         let heights = |entries: &[(&str, u64, u64)]| {
-            let lines = tank(entries).lines(60.0, Entry::now());
+            let lines = tank(entries).lines(ANIMALS, 60.0, Entry::now());
             [0, 1, 2, 3].map(|depth| lines[depth + 1] - lines[depth])
         };
 
@@ -681,7 +714,7 @@ mod tests {
                     let mut tank = tank(&[("fish", 9, days)]);
                     tank.swimmers[0].y = place;
 
-                    let lines = tank.lines(rows, Entry::now());
+                    let lines = tank.lines(ANIMALS, rows, Entry::now());
                     let (top, bottom) = layer(depth, &lines);
                     let row = tank.swimmers[0].row((high, high), &lines, Entry::now());
                     assert!(row - high >= top - 0.01 && row + high <= bottom + 0.01);
@@ -707,7 +740,7 @@ mod tests {
         let mut tank = tank(&[]);
         for index in 0..60 {
             let name = format!("file-{index}");
-            tank.add(Entry::example(&name, 5000 - index, index * 9), 0);
+            tank.add([(Entry::example(&name, 5000 - index, index * 9), 0)]);
         }
 
         assert_eq!(
@@ -723,7 +756,7 @@ mod tests {
         let mut tank = tank(&[]);
         for index in 0..300_u16 {
             let bytes = 90_000_000 - u64::from(index) * 1000;
-            tank.add(Entry::example(&format!("file-{index}"), bytes, 5), 0);
+            tank.add([(Entry::example(&format!("file-{index}"), bytes, 5), 0)]);
         }
         let place = |selected| {
             let poses = tank.poses(AREA, selected, Entry::now());
@@ -740,6 +773,22 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_visible_moves() {
+        let mut tank = tank(&[]);
+        let entry = |index: u64| Entry::example(&format!("file-{index}"), 9000 - index, 5);
+        tank.add((0..400).map(|index| (entry(index), 0)));
+        let phases = |tank: &Tank| tank.swimmers.iter().map(|it| it.phase).collect::<Vec<_>>();
+        let before = phases(&tank);
+
+        tank.swim(AREA, Some(300), Entry::now());
+
+        let after = phases(&tank);
+        let moves = |index: usize| (before[index] - after[index]).abs() > 0.001;
+        assert!(moves(0) && moves(ANIMALS + PLANKTON - 1) && moves(300));
+        assert!(!moves(ANIMALS + PLANKTON) && !moves(399));
+    }
+
+    #[test]
     fn what_grew_is_fat_and_has_a_name() {
         let mut tank = tank(&[]);
         for index in 0..60_u8 {
@@ -750,12 +799,14 @@ mod tests {
                 0
             };
             let name = format!("file-{index}");
-            tank.add(
-                Entry::example(&name, 90_000_000 - u64::from(index), 5),
-                grown,
-            );
+            let entry = Entry::example(&name, 90_000_000 - u64::from(index), 5);
+            tank.add([(entry, grown)]);
         }
-        assert_eq!(tank.most_grown(), [35, 29, 23, 17, 11], "59 is plankton");
+        assert_eq!(
+            tank.most_grown(ANIMALS),
+            [35, 29, 23, 17, 11],
+            "59 is plankton"
+        );
 
         let poses = tank.poses(AREA, None, Entry::now());
         assert!(poses[35].girth > 1.2 && (poses[34].girth - 1.0).abs() < 0.01);

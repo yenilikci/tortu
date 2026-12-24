@@ -22,19 +22,20 @@ const QUADRANTS: [char; 16] = [
 /// Colors closer than this look the same, so a cell needs only one of them.
 const SAME_COLOR: f32 = 700.0;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Pixel {
     color: Rgb,
     /// Part of a thing in the water, and not the water.
     is_solid: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Glyph {
     symbol: char,
     color: Rgb,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Canvas {
     columns: u16,
     rows: u16,
@@ -184,7 +185,7 @@ fn reduce(quad: &[Pixel; 4]) -> (char, Rgb, Rgb) {
     };
     let side = |front: bool| {
         let same = quad.iter().zip(is_front).filter(|(_, it)| *it == front);
-        average(&same.map(|(pixel, _)| *pixel).collect::<Vec<_>>())
+        average(same.map(|(pixel, _)| pixel))
     };
     let bits = [1, 2, 4, 8].iter().zip(is_front);
     let index: usize = bits.map(|(bit, front)| if front { *bit } else { 0 }).sum();
@@ -202,7 +203,7 @@ fn shade(quad: &[Pixel; 4], glyph: Option<Glyph>) -> char {
     DENSITY[usize::from(whole(light)).min(9)]
 }
 
-fn average(pixels: &[Pixel]) -> Rgb {
+fn average<'a>(pixels: impl IntoIterator<Item = &'a Pixel>) -> Rgb {
     let mut sum = [0.0; 3];
     let mut count = 0.0;
     for pixel in pixels {

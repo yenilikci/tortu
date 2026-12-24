@@ -95,7 +95,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let colors = app.colors;
     let count = app.tank.entries().len();
     let mut facts = vec![
-        Span::styled(format::size(total(app)), colors.number()),
+        Span::styled(format::size(app.tank.bytes()), colors.number()),
         Span::raw(format!("  {} ", format::items(count))),
     ];
     let basket = app.basket.items().len();
@@ -118,10 +118,6 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let folder = format!(" {}", format::shorten(&folder, room));
     frame.render_widget(facts, area);
     frame.render_widget(Span::styled(folder, colors.strong()), area);
-}
-
-fn total(app: &App) -> u64 {
-    app.tank.entries().map(|entry| entry.bytes).sum()
 }
 
 /// How to read the picture or the list. What grew comes first, because a narrow
@@ -178,7 +174,7 @@ fn pairs(
 /// What is known about the selected entry.
 fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
     let (entry, colors) = (&swimmer.entry, app.colors);
-    let percent = entry.bytes.saturating_mul(100) / total(app).max(1);
+    let percent = entry.bytes.saturating_mul(100) / app.tank.bytes().max(1);
     let name = format::shorten(&format::name(entry), 40);
     let growth = match since(app) {
         Some(day) if swimmer.grown > 0 => {
@@ -281,7 +277,7 @@ pub(crate) mod tests {
         let mut app = App::open(root.path(), None).unwrap();
         app.is_scanning = false;
         for (name, bytes, days) in entries {
-            app.tank.add(Entry::example(name, *bytes, *days), 0);
+            app.tank.add([(Entry::example(name, *bytes, *days), 0)]);
         }
         (app, root)
     }
@@ -372,7 +368,7 @@ pub(crate) mod tests {
         assert!(rows[28].starts_with(" deeper = older"), "{}", rows[28]);
 
         app.tank
-            .add(Entry::example("b.zip", 90_000_000, 0), 60_000_000);
+            .add([(Entry::example("b.zip", 90_000_000, 0), 60_000_000)]);
 
         let rows = picture(&app, 100, 30);
         let expected = " fat = grew since 2026-12-24   deeper = older";

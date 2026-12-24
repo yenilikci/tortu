@@ -14,7 +14,11 @@ use std::{
 
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    crossterm::{
+        event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+        execute, queue,
+        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+    },
 };
 
 use crate::{
@@ -109,8 +113,11 @@ impl App {
         let mut next = Instant::now();
         while !self.is_done {
             self.receive();
+            // The terminal shows the whole picture at once, and not half of it.
+            queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
             let screen = terminal.draw(|frame| ui::draw(frame, &self, SystemTime::now()))?;
             let area = ui::water(screen.area);
+            execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
             // After the screen, so that it shows what moves.
             self.clean();
             let wait = next.saturating_duration_since(Instant::now());
@@ -127,24 +134,27 @@ impl App {
         Ok(())
     }
 
-    /// Takes what the scan found since the last call.
+    /// Takes what the scan found since the last call. It stops early when there
+    /// is a lot, so that the animals and the keys do not have to wait.
     fn receive(&mut self) {
-        let count = self.tank.entries().len();
-        while self.is_scanning {
+        let end = Instant::now() + TICK / 2;
+        let mut entries = Vec::new();
+        while self.is_scanning && Instant::now() < end {
             match self.scan.events.try_recv() {
                 Ok(scan::Event::Entry(entry)) => {
                     // What the scan left out inside the entry came before it.
                     let folder = &self.folder;
                     let baseline = self.baseline.as_ref().filter(|it| it.has_disk_of(folder));
                     let grown = baseline.map(|it| it.growth(folder, &entry, &self.skipped));
-                    self.tank.add(entry, grown.unwrap_or_default());
+                    entries.push((entry, grown.unwrap_or_default()));
                 }
                 Ok(scan::Event::Skipped(item)) => self.skipped.push(item),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.is_scanning = false,
             }
         }
-        if self.tank.entries().len() > count {
+        if !entries.is_empty() {
+            self.tank.add(entries);
             self.mark();
         }
     }
@@ -152,8 +162,9 @@ impl App {
     /// Shows which animals are in the basket.
     fn mark(&mut self) {
         let (basket, folder) = (&self.basket, &self.folder);
+        let is_empty = basket.items().is_empty();
         self.tank
-            .hook(|entry| basket.holds(&folder.join(&entry.name)));
+            .hook(|entry| !is_empty && basket.holds(&folder.join(&entry.name)));
     }
 
     fn press(&mut self, key: KeyEvent) {

@@ -40,32 +40,36 @@ pub(crate) fn water(depth: f32) -> Rgb {
     }
 }
 
-/// Makes a canvas with the water and everything that does not live in it.
-pub(crate) fn paint(columns: u16, rows: u16, time: f32, colors: Colors) -> Canvas {
+/// The last picture of what only the light changes. The light moves in few
+/// steps, so most of the time there is no need to paint it again.
+#[derive(Debug, Default)]
+pub(crate) struct Scenery {
+    still: Option<Canvas>,
+    /// The window, the light and the colors of the picture.
+    of: (u16, u16, f32, Option<Colors>),
+}
+
+impl Scenery {
+    /// Makes a canvas with the water and everything that does not live in it.
+    pub(crate) fn paint(&mut self, columns: u16, rows: u16, time: f32, colors: Colors) -> Canvas {
+        let light = (time * 3.0).floor() / 3.0;
+        let of = (columns, rows, light, Some(colors));
+        let still = self.still.take().filter(|_| self.of == of);
+        let still = still.unwrap_or_else(|| paint_still(columns, rows, light, colors));
+        let mut canvas = still.clone();
+        (self.still, self.of) = (Some(still), of);
+        paint_moving(&mut canvas, time, colors);
+        canvas
+    }
+}
+
+fn paint_still(columns: u16, rows: u16, light: f32, colors: Colors) -> Canvas {
     let (width, height) = (f32::from(columns), f32::from(rows));
-    // Light that moves in few steps means less to send to the terminal.
-    let light = (time * 3.0).floor() / 3.0;
     let mut canvas = Canvas::new(columns, rows, |x, y| background(x, y, height, light));
-    let size = scale(height);
-    let ground = floor(height);
+    let (size, ground) = (scale(height), floor(height));
     if colors == Colors::None {
         // Without colors, plants and rocks look too much like the animals.
-        bubbles(&mut canvas, ground, time);
         return canvas;
-    }
-
-    for (index, (at, high)) in [
-        (0.03, 0.62),
-        (0.075, 0.44),
-        (0.11, 0.7),
-        (0.9, 0.5),
-        (0.94, 0.74),
-        (0.975, 0.4),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        kelp(&mut canvas, at * width, high * height, hash(&index), time);
     }
     for (at, wide, high) in [(0.17, 9.0, 3.2), (0.7, 12.0, 4.2), (0.78, 7.0, 2.4)] {
         rock(
@@ -84,12 +88,34 @@ pub(crate) fn paint(columns: u16, rows: u16, time: f32, colors: Colors) -> Canva
     sponge(&mut canvas, 0.4 * width, ground + 0.6, size);
     sand(&mut canvas, ground, light);
     brain_coral(&mut canvas, 0.52 * width, ground + 0.7, size);
-    for at in [0.3, 0.6, 0.87] {
-        anemone(&mut canvas, at * width, ground + 0.9, size, time);
-    }
     starfish(&mut canvas, 0.46 * width, ground + 1.0, size);
-    bubbles(&mut canvas, ground, time);
     canvas
+}
+
+fn paint_moving(canvas: &mut Canvas, time: f32, colors: Colors) {
+    let (width, height) = (canvas.columns(), canvas.rows());
+    let (size, ground) = (scale(height), floor(height));
+    if colors == Colors::None {
+        bubbles(canvas, ground, time);
+        return;
+    }
+    for (index, (at, high)) in [
+        (0.03, 0.62),
+        (0.075, 0.44),
+        (0.11, 0.7),
+        (0.9, 0.5),
+        (0.94, 0.74),
+        (0.975, 0.4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        kelp(canvas, at * width, high * height, hash(&index), time);
+    }
+    for at in [0.3, 0.6, 0.87] {
+        anemone(canvas, at * width, ground + 0.9, size, time);
+    }
+    bubbles(canvas, ground, time);
 }
 
 fn background(x: f32, y: f32, rows: f32, time: f32) -> Rgb {
@@ -333,6 +359,8 @@ fn bubbles(canvas: &mut Canvas, ground: f32, time: f32) {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{buffer::Buffer, layout::Rect};
+
     use super::*;
 
     #[test]
@@ -346,12 +374,39 @@ mod tests {
 
     #[test]
     fn paints_windows_of_every_size() {
+        let mut scenery = Scenery::default();
         for (columns, rows) in [(1, 1), (50, 14), (80, 24), (300, 90)] {
             for colors in [Colors::All, Colors::None] {
-                let canvas = paint(columns, rows, 12.5, colors);
+                let canvas = scenery.paint(columns, rows, 12.5, colors);
                 assert!((canvas.columns() - f32::from(columns)).abs() < 0.1);
                 assert!(floor(canvas.rows()) < canvas.rows());
             }
+        }
+    }
+
+    #[test]
+    fn a_kept_picture_looks_like_a_new_one() {
+        let mut scenery = Scenery::default();
+        let mut picture = |window: (u16, u16), time, colors, is_new| {
+            if is_new {
+                scenery = Scenery::default();
+            }
+            let area = Rect::new(0, 0, window.0, window.1);
+            let mut buffer = Buffer::empty(area);
+            let canvas = scenery.paint(area.width, area.height, time, colors);
+            canvas.show(area, &mut buffer, Colors::All);
+            buffer
+        };
+        // The same light, another light, another window and other colors.
+        for (window, time, colors) in [
+            ((60, 20), 1.0, Colors::All),
+            ((60, 20), 1.1, Colors::All),
+            ((60, 20), 1.4, Colors::All),
+            ((61, 20), 1.4, Colors::All),
+            ((61, 20), 1.4, Colors::None),
+        ] {
+            let kept = picture(window, time, colors, false);
+            assert!(kept == picture(window, time, colors, true), "{time}");
         }
     }
 }
