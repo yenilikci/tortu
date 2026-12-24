@@ -35,6 +35,9 @@ const STEP: f32 = 0.06;
 /// The names of the depths, from the surface to the floor.
 const DEPTHS: [&str; 4] = [" today ", " < 30 days ", " < 1 year ", " > 1 year "];
 
+/// The rows of the lines where the [`DEPTHS`] start, and last the floor.
+type Lines = [f32; 5];
+
 /// An entry, and where it swims.
 #[derive(Debug)]
 pub(crate) struct Swimmer {
@@ -72,9 +75,12 @@ impl Swimmer {
         species(&self.entry, now)
     }
 
-    /// The height in the whole water, from 0 to 1.
-    fn height(&self, now: SystemTime) -> f32 {
-        (f32::from(depth(&self.entry, now)) + self.y) / 4.0
+    /// The row of its middle, which has to have this much room over and under
+    /// it. All of that is in the layer of its age, unless the layer is too low.
+    fn row(&self, (over, under): (f32, f32), lines: &Lines, now: SystemTime) -> f32 {
+        let (top, bottom) = layer(depth(&self.entry, now), lines);
+        let (top, bottom) = (top + over, bottom - under);
+        f32::midpoint(top, bottom) + (self.y - 0.5) * (bottom - top).max(0.0)
     }
 
     /// Swims for one step. `danger` is the side where a shark is.
@@ -141,31 +147,58 @@ impl Tank {
         self.swimmers.iter().map(|swimmer| &swimmer.entry)
     }
 
+    /// The largest entries, each with its length and its share of the length
+    /// that is half of its height.
+    fn animals(&self, now: SystemTime) -> impl Iterator<Item = (&Swimmer, f32, f32)> {
+        self.swimmers.iter().take(ANIMALS).map(move |it| {
+            let high = it.species(now).half_height();
+            (it, animal::length(&it.entry), high)
+        })
+    }
+
+    /// Divides the water into the depths. Most folders are of about one age, so
+    /// a depth gets more room when more or larger animals are in it.
+    fn lines(&self, rows: f32, now: SystemTime) -> Lines {
+        let water = scene::floor(rows) - SURFACE;
+        // Not 0, so that an empty tank is divided too.
+        let mut full = [1.0; 4];
+        for (it, length, high) in self.animals(now) {
+            full[usize::from(depth(&it.entry, now))] += length * length * high;
+        }
+        let total: f32 = full.iter().sum();
+        // Every depth has a line and at least two rows for an animal.
+        let least = (water * 0.1).max(3.0).min(water / 4.0);
+        let mut row = SURFACE + 0.5;
+        let mut lines = [row.floor(); 5];
+        for (line, part) in lines.iter_mut().skip(1).zip(full) {
+            row += least + (water - least * 4.0) * part / total;
+            *line = row.floor();
+        }
+        lines
+    }
+
     /// Finds the place and the size of every animal in a window.
     fn poses(&self, area: Rect, selected: Option<usize>, now: SystemTime) -> Vec<Pose> {
-        let (columns, floor) = (f32::from(area.width), scene::floor(area.height.into()));
-        let water = floor - SURFACE;
-        let animals = || {
-            self.swimmers.iter().take(ANIMALS).map(|it| {
-                let high = it.species(now).half_height();
-                (it, animal::length(&it.entry), high)
-            })
-        };
+        let (columns, rows) = (f32::from(area.width), f32::from(area.height));
+        let (floor, lines) = (scene::floor(rows), self.lines(rows, now));
         // The more animals there are, the smaller all of them become.
-        let full: f32 = animals()
+        let full: f32 = self
+            .animals(now)
             .map(|(_, length, high)| length * length * high)
             .sum();
-        let size = (0.3 * columns * water / full.max(1.0))
+        let size = (0.3 * columns * (floor - SURFACE) / full.max(1.0))
             .sqrt()
             .clamp(0.4, 1.5);
         let mut poses = Vec::new();
-        for (index, (it, length, high)) in animals().enumerate() {
+        for (index, (it, length, high)) in self.animals(now).enumerate() {
             // A pufferfish shows that there is more inside.
             let is_puffed = Some(index) == selected && it.species(now) == Species::Pufferfish;
             let size = if is_puffed { size * 1.25 } else { size };
             let length = (length * size).max(3.0).min(columns * 0.4);
             let high = length * high / 2.0;
-            let y = SURFACE + it.height(now) * water;
+            // With a row for the name, which is easy to match when it is under
+            // the animal.
+            let y = it.row((high, high + 1.0), &lines, now);
             poses.push(Pose {
                 x: 1.0 + length / 2.0 + it.x * (columns - 2.0 - length),
                 y: y.min(floor + 0.5 - high).max(SURFACE + 0.4 + high),
@@ -224,15 +257,15 @@ impl Tank {
     ) {
         let poses = self.poses(area, selected, now);
         let mut canvas = scene::paint(area.width, area.height, self.time, colors);
-        let depth = (scene::floor(canvas.rows()) - SURFACE) / 4.0;
-        let starts = [0.0, 1.0, 2.0, 3.0].map(|index| SURFACE + 0.5 + index * depth);
+        let lines = self.lines(canvas.rows(), now);
         for column in (0..area.width).step_by(3) {
-            for (start, index) in starts.iter().zip([0.0, 1.0, 2.0, 3.0]).skip(1) {
-                let color = mix(scene::water(index / 4.0), [220.0, 240.0, 250.0], 0.45);
-                canvas.symbol(column.into(), *start, '·', color);
+            for line in &lines[1..4] {
+                let water = scene::water(share_of_water(*line, canvas.rows()));
+                let color = mix(water, [220.0, 240.0, 250.0], 0.45);
+                canvas.symbol(column.into(), *line, '·', color);
             }
         }
-        self.draw_plankton(&mut canvas, now);
+        self.draw_plankton(&mut canvas, &lines, now);
 
         // The largest are drawn last, and the selected one after them, so they
         // are never hidden.
@@ -243,12 +276,13 @@ impl Tank {
         for (index, swimmer) in back.into_iter().chain(front) {
             let is_selected = Some(index) == selected;
             let pose = &poses[index];
-            let water = scene::water(swimmer.height(now));
+            let deep = share_of_water(pose.y, canvas.rows());
+            let water = scene::water(deep);
             // Water between the animal and the viewer.
             let blur = match (selected, is_selected) {
                 (_, true) => 0.0,
                 (Some(_), false) => 0.6,
-                (None, false) => 0.02 + 0.08 * swimmer.height(now),
+                (None, false) => 0.02 + 0.08 * deep,
             };
             let species = swimmer.species(now);
             animal::draw(&mut canvas, species, pose, |color| mix(color, water, blur));
@@ -256,22 +290,22 @@ impl Tank {
             let names = usize::from(area.width) * usize::from(area.height) / 700;
             if index < names.clamp(3, 10) || is_selected {
                 let high = pose.length * species.half_height() / 2.0;
-                let rows = [pose.y + high + 0.8, pose.y - high - 1.2];
+                let sides = [pose.y + high + 0.8, pose.y - high - 1.2];
                 labels.push((
                     is_selected,
                     (pose.x, pose.length / 2.0),
-                    rows,
+                    sides,
                     &swimmer.entry,
                 ));
             }
         }
         canvas.show(area, buffer, colors);
 
-        for (name, start) in DEPTHS.iter().zip(starts) {
-            buffer.set_string(area.x, area.y + whole(start), name, colors.quiet());
+        for (name, line) in DEPTHS.iter().zip(lines) {
+            buffer.set_string(area.x, area.y + whole(line), name, colors.quiet());
         }
         let mut taken: Vec<Rect> = Vec::new();
-        for (is_selected, (x, half), rows, entry) in labels.into_iter().rev() {
+        for (is_selected, (x, half), sides, entry) in labels.into_iter().rev() {
             let name = match selected {
                 _ if is_selected => colors.selected(),
                 Some(_) => colors.quiet(),
@@ -282,11 +316,16 @@ impl Tank {
                 .unwrap_or(area.width)
                 .min(area.width);
             let column = whole(x - f32::from(width) / 2.0).min(area.width - width);
-            // Under the animal, or above it if another name is there.
-            let place = rows
-                .map(|row| whole(row).min(area.height - 1))
-                .map(|row| Rect::new(area.x + column, area.y + row, width, 1))
+            // Under the animal, or above it if another name is there. The name
+            // tells the age too, so it goes over the animal before it goes into
+            // another layer.
+            let (top, bottom) = layer(depth(entry, now), &lines);
+            let [under, above] = sides;
+            let inside = |row: f32| row.clamp(top, bottom - 1.0);
+            let place = [under, above, inside(under), inside(above)]
                 .into_iter()
+                .filter(|row| (top..bottom).contains(row))
+                .map(|row| Rect::new(area.x + column, area.y + whole(row), width, 1))
                 .find(|place| !taken.iter().any(|other| other.intersects(*place)));
             if let Some(place) = place {
                 buffer.set_line(place.x, place.y, &label, width);
@@ -294,27 +333,24 @@ impl Tank {
             }
             if is_selected {
                 // No other name may cover the selected animal.
-                let [bottom, top] = rows;
-                let (left, top) = (whole(x - half), whole(top + 1.2));
-                let size = (whole(half * 2.0), whole(bottom).saturating_sub(top));
+                let (left, top) = (whole(x - half), whole(above + 1.2));
+                let size = (whole(half * 2.0), whole(under).saturating_sub(top));
                 taken.push(Rect::new(area.x + left, area.y + top, size.0, size.1));
             }
         }
     }
 
-    fn draw_plankton(&self, canvas: &mut Canvas, now: SystemTime) {
-        let (columns, floor) = (canvas.columns(), scene::floor(canvas.rows()));
+    fn draw_plankton(&self, canvas: &mut Canvas, lines: &Lines, now: SystemTime) {
         for swimmer in self.swimmers.iter().skip(ANIMALS).take(PLANKTON) {
             let glow = 0.5 + 0.5 * swimmer.phase.sin();
-            let depth = swimmer.height(now);
+            let y = swimmer.row((0.5, 0.5), lines, now);
             let color = mix(
-                scene::water(depth),
+                scene::water(share_of_water(y, canvas.rows())),
                 [190.0, 255.0, 214.0],
                 0.35 + 0.5 * glow,
             );
             let symbol = if glow > 0.6 { '*' } else { '·' };
-            let y = SURFACE + 0.6 + depth * (floor - SURFACE - 1.0);
-            canvas.symbol(swimmer.x * columns, y, symbol, color);
+            canvas.symbol(swimmer.x * canvas.columns(), y, symbol, color);
         }
     }
 }
@@ -346,6 +382,17 @@ fn depth(entry: &Entry, now: SystemTime) -> u8 {
         Some(30..365) => 2,
         Some(_) => 3,
     }
+}
+
+/// The water of a depth, from below its line to the next one.
+fn layer(depth: u8, lines: &Lines) -> (f32, f32) {
+    let depth = usize::from(depth);
+    (lines[depth] + 1.0, lines[depth + 1])
+}
+
+/// How deep a row is: 0 at the surface and 1 at the floor.
+fn share_of_water(row: f32, rows: f32) -> f32 {
+    (row - SURFACE) / (scene::floor(rows) - SURFACE)
 }
 
 #[cfg(test)]
@@ -491,6 +538,77 @@ mod tests {
             let old = row_of(&picture, " old.zip  700.0 MB ").unwrap();
             assert!(row_of(&picture, " > 1 year ").unwrap() <= old);
             assert!(new < old);
+        }
+    }
+
+    #[test]
+    fn a_name_is_in_the_depth_of_its_age() {
+        for height in [14, 24, 40, 60] {
+            let area = Rect::new(0, 0, 100, height);
+            for (depth, days) in [0, 5, 90, 900].into_iter().enumerate() {
+                for place in [0.0, 0.5, 1.0] {
+                    // The others leave little room in the other depths.
+                    let mut tank = tank(&[
+                        ("large/", 3 * GB, days),
+                        ("b/", 2 * GB, 90),
+                        ("c/", 2 * GB, 90),
+                    ]);
+                    tank.swimmers[0].y = place;
+
+                    let picture = picture(&tank, area, None, Colors::All);
+                    let name = row_of(&picture, " large/  3.0 GB ").unwrap();
+                    let line = |depth: usize| row_of(&picture, DEPTHS.get(depth)?);
+                    assert!(line(depth).unwrap() < name, "{height} {days} {place}");
+                    assert!(
+                        line(depth + 1).is_none_or(|next| name < next),
+                        "{height} {days} {place}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_depth_with_more_animals_has_more_room() {
+        let heights = |entries: &[(&str, u64, u64)]| {
+            let lines = tank(entries).lines(60.0, Entry::now());
+            [0, 1, 2, 3].map(|depth| lines[depth + 1] - lines[depth])
+        };
+
+        let [today, month, year, old] = heights(&[]);
+        assert!((today - old).abs() < 1.1 && (month - year).abs() < 1.1);
+        let [today, month, year, old] =
+            heights(&[("a/", GB, 90), ("b/", GB, 90), ("c", 90_000, 5)]);
+        assert!(year > month && month > today && month > old);
+        assert!(today >= 3.0 && old >= 3.0, "an empty depth is still there");
+    }
+
+    #[test]
+    fn an_animal_is_in_the_depth_of_its_age() {
+        for rows in [14.0, 24.0, 40.0, 60.0] {
+            for (depth, days) in (0..).zip([0, 5, 90, 900]) {
+                for (place, high) in [(0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (1.0, 1.0)] {
+                    let mut tank = tank(&[("fish", 9, days)]);
+                    tank.swimmers[0].y = place;
+
+                    let lines = tank.lines(rows, Entry::now());
+                    let (top, bottom) = layer(depth, &lines);
+                    let row = tank.swimmers[0].row((high, high), &lines, Entry::now());
+                    assert!(row - high >= top - 0.01 && row + high <= bottom + 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_under_its_animal() {
+        for place in [0.0, 0.5, 1.0] {
+            let mut tank = tank(&[("large/", 3 * GB, 90), ("b/", 2 * GB, 5)]);
+            tank.swimmers[0].y = place;
+
+            let name = row_of(&picture(&tank, AREA, None, Colors::All), " large/ ").unwrap();
+            let pose = &tank.poses(AREA, None, Entry::now())[0];
+            assert!(name > whole(pose.y).into(), "{place}");
         }
     }
 

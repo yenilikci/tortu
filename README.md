@@ -25,7 +25,7 @@ tortu ~/Downloads
 
 The aquarium is a chart of the folder:
 
-- **Depth is age.** What changed today swims at the surface, and what nobody changed for a year is at the bottom.
+- **Depth is age.** What changed today swims at the surface, and what nobody changed for a year is at the bottom. An age with more in it gets more room.
 - **Length is size.** The 40 largest entries are animals, and up to 150 more are plankton.
 - **The animal is the kind.** Turtles are folders. Pictures are angelfish, films and music are tangs, archives are pufferfish, code is a tetra, documents are clownfish, and other files are goldfish. From 1 GB, a file is a shark, and from 10 GB a whale. After a year without a change, only bones are left.
 
