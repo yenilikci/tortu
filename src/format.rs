@@ -26,6 +26,12 @@ pub(crate) fn size(bytes: u64) -> String {
     format!("{}.{} {unit}", tenths / 10, tenths % 10)
 }
 
+/// Counts items in words.
+pub(crate) fn items(count: usize) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} item{plural}")
+}
+
 /// Formats how a size changed, with its sign.
 pub(crate) fn change(before: u64, after: u64) -> String {
     let difference = size(after.abs_diff(before));

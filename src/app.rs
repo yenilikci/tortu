@@ -5,6 +5,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, IsTerminal},
+    mem,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::TryRecvError,
@@ -17,6 +18,7 @@ use ratatui::{
 };
 
 use crate::{
+    basket::{Basket, Item, Refusal},
     format,
     growth::Baseline,
     report,
@@ -60,7 +62,26 @@ pub(crate) struct App {
     pub(crate) selected: Option<OsString>,
     pub(crate) shows_list: bool,
     pub(crate) message: Option<String>,
+    pub(crate) basket: Basket,
+    /// The clean-up covers the aquarium while there is one.
+    pub(crate) cleanup: Option<Cleanup>,
     is_done: bool,
+}
+
+/// The clean-up of what is in the basket.
+#[derive(Debug)]
+pub(crate) enum Cleanup {
+    /// Asks before anything moves. Holds the selected item.
+    Question(usize),
+    /// The user said yes. The basket gets empty, one item after another.
+    Answer(Report),
+}
+
+/// What happened to the items of the basket.
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub(crate) moved: Vec<Item>,
+    pub(crate) stayed: Vec<(Item, Refusal)>,
 }
 
 impl App {
@@ -78,6 +99,8 @@ impl App {
             selected: None,
             shows_list: false,
             message: None,
+            basket: Basket::find(),
+            cleanup: None,
             is_done: false,
         })
     }
@@ -88,6 +111,8 @@ impl App {
             self.receive();
             let screen = terminal.draw(|frame| ui::draw(frame, &self, SystemTime::now()))?;
             let area = ui::water(screen.area);
+            // After the screen, so that it shows what moves.
+            self.clean();
             let wait = next.saturating_duration_since(Instant::now());
             if event::poll(wait)?
                 && let Event::Key(key) = event::read()?
@@ -104,6 +129,7 @@ impl App {
 
     /// Takes what the scan found since the last call.
     fn receive(&mut self) {
+        let count = self.tank.entries().len();
         while self.is_scanning {
             match self.scan.events.try_recv() {
                 Ok(scan::Event::Entry(entry)) => {
@@ -118,23 +144,120 @@ impl App {
                 Err(TryRecvError::Disconnected) => self.is_scanning = false,
             }
         }
+        if self.tank.entries().len() > count {
+            self.mark();
+        }
+    }
+
+    /// Shows which animals are in the basket.
+    fn mark(&mut self) {
+        let (basket, folder) = (&self.basket, &self.folder);
+        self.tank
+            .hook(|entry| basket.holds(&folder.join(&entry.name)));
     }
 
     fn press(&mut self, key: KeyEvent) {
         self.message = None;
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        match (key.code, &self.cleanup) {
+            (KeyCode::Char('c'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.is_done = true;
             }
-            KeyCode::Char('q' | 'Q') => self.is_done = true,
+            (KeyCode::Char('q' | 'Q'), _) => self.is_done = true,
+            (code, None) => self.press_in_tank(code),
+            (code, Some(Cleanup::Question(index))) => self.answer(code, *index),
+            // Until the basket is empty, there is nothing to go back to.
+            (KeyCode::Enter | KeyCode::Esc, Some(Cleanup::Answer(_)))
+                if self.basket.items().is_empty() =>
+            {
+                self.cleanup = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn press_in_tank(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Char('l' | 'L') => self.shows_list = !self.shows_list,
             KeyCode::Esc => self.selected = None,
             KeyCode::Tab | KeyCode::Down => self.select(true),
             KeyCode::BackTab | KeyCode::Up => self.select(false),
             KeyCode::Enter => self.enter(),
             KeyCode::Backspace => self.leave(),
+            KeyCode::Char(' ') => self.pick(),
+            KeyCode::Char('t' | 'T') => {
+                if self.basket.items().is_empty() {
+                    let hint = "The basket is empty. Tab selects, and Space puts it in.";
+                    self.message = Some(hint.into());
+                } else {
+                    self.cleanup = Some(Cleanup::Question(0));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Handles a key while the question is on the screen. Only `Y` moves the
+    /// items, because Enter is easy to press by accident.
+    fn answer(&mut self, code: KeyCode, index: usize) {
+        let count = self.basket.items().len();
+        let next = match code {
+            KeyCode::Tab | KeyCode::Down => step(Some(index), count, true),
+            KeyCode::BackTab | KeyCode::Up => step(Some(index), count, false),
+            KeyCode::Char(' ') => {
+                self.basket.take_out(index);
+                self.mark();
+                index.min(count.saturating_sub(2))
+            }
+            KeyCode::Char('y' | 'Y') => {
+                self.cleanup = Some(Cleanup::Answer(Report::default()));
+                return;
+            }
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => {
+                self.cleanup = None;
+                return;
+            }
+            _ => index,
+        };
+        let is_empty = self.basket.items().is_empty();
+        self.cleanup = (!is_empty).then_some(Cleanup::Question(next));
+    }
+
+    /// Moves one item of the basket, if the user said yes.
+    fn clean(&mut self) {
+        let Some(Cleanup::Answer(report)) = &mut self.cleanup else {
+            return;
+        };
+        let Some((item, result)) = self.basket.move_next() else {
+            return;
+        };
+        match result {
+            Ok(()) => report.moved.push(item),
+            Err(refusal) => report.stayed.push((item, refusal)),
+        }
+        if self.basket.items().is_empty() {
+            self.refresh();
+        }
+    }
+
+    /// Scans again after a clean-up, because the sizes are not right any more.
+    fn refresh(&mut self) {
+        // The folder itself may be in the Trash now.
+        let mut folders = self.folder.ancestors();
+        let folder = folders.find(|it| it.is_dir()).unwrap_or(Path::new("/"));
+        let folder = folder.to_path_buf();
+        self.go(&folder, None);
+    }
+
+    /// Puts the selected entry into the basket, or takes it out.
+    fn pick(&mut self) {
+        let Some(entry) = self.entry().cloned() else {
+            self.message = Some("Tab selects what goes into the basket.".into());
+            return;
+        };
+        if let Err(refusal) = self.basket.toggle(&self.folder, &entry) {
+            self.message = Some(format!("It stays: {refusal}"));
+        }
+        self.mark();
     }
 
     /// Position of the selected entry. There is none until the scan finds it.
@@ -156,13 +279,7 @@ impl App {
             tank::ANIMALS
         };
         let count = self.tank.entries().len().min(limit);
-        let next = match self.position() {
-            Some(index) if smaller => index + 1,
-            Some(index) => index.checked_sub(1).unwrap_or(count - 1),
-            None if smaller => 0,
-            None => count.saturating_sub(1),
-        };
-        let next = if next < count { next } else { 0 };
+        let next = step(self.position(), count, smaller);
         self.selected = self
             .tank
             .entries()
@@ -190,11 +307,11 @@ impl App {
     fn go(&mut self, folder: &Path, selected: Option<OsString>) {
         match Self::open(folder, self.baseline.clone()) {
             Ok(app) => {
-                *self = Self {
-                    selected,
-                    shows_list: self.shows_list,
-                    ..app
-                }
+                let before = mem::replace(self, app);
+                self.selected = selected;
+                self.shows_list = before.shows_list;
+                self.basket = before.basket;
+                self.cleanup = before.cleanup;
             }
             Err(error) => {
                 let name = format::printable(folder.as_os_str());
@@ -204,6 +321,17 @@ impl App {
     }
 }
 
+/// The row after `index`, or the one before it, in a circle of `count` rows.
+fn step(index: Option<usize>, count: usize, forward: bool) -> usize {
+    let next = match index {
+        Some(index) if forward => index + 1,
+        Some(index) => index.checked_sub(1).unwrap_or(count - 1),
+        None if forward => 0,
+        None => count.saturating_sub(1),
+    };
+    if next < count { next } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{os::unix::fs::PermissionsExt, thread};
@@ -211,17 +339,48 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use crate::history::Record;
+    use crate::{history::Record, trash::Trash};
 
     /// Opens a folder with `large/inside` and `small`, and waits for the scan.
+    /// Its Trash is in another temporary folder.
     fn sample() -> (App, TempDir) {
         let root = tempdir().unwrap();
-        fs::create_dir(root.path().join("large")).unwrap();
-        fs::write(root.path().join("large/inside"), vec![7; 500_000]).unwrap();
-        fs::write(root.path().join("small"), "7").unwrap();
-        let mut app = App::open(root.path(), None).unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir_all(folder.join("large")).unwrap();
+        fs::write(folder.join("large/inside"), vec![7; 500_000]).unwrap();
+        fs::write(folder.join("small"), "7").unwrap();
+        let mut app = App::open(&folder, None).unwrap();
+        let home = fs::canonicalize(root.path()).unwrap().join("home");
+        let trash = Trash::new(&home, None, false);
+        app.basket = Basket::new(home, trash);
         wait(&mut app);
         (app, root)
+    }
+
+    /// The same with `large` in the basket, and the path of the folder.
+    fn full() -> (App, PathBuf, TempDir) {
+        let (mut app, root) = sample();
+        press(&mut app, &[KeyCode::Tab, KeyCode::Char(' ')]);
+        let folder = app.folder.clone();
+        (app, folder, root)
+    }
+
+    /// Says yes to the question, and lets the clean-up run to its end. Returns
+    /// how many items moved and how many stayed.
+    fn clean_up(app: &mut App) -> Option<(usize, usize)> {
+        press(app, &[KeyCode::Char('t'), KeyCode::Char('y')]);
+        while !app.basket.items().is_empty() {
+            app.clean();
+        }
+        wait(app);
+        result(app)
+    }
+
+    fn result(app: &App) -> Option<(usize, usize)> {
+        match &app.cleanup {
+            Some(Cleanup::Answer(report)) => Some((report.moved.len(), report.stayed.len())),
+            _ => None,
+        }
     }
 
     fn wait(app: &mut App) {
@@ -295,7 +454,7 @@ mod tests {
     fn stays_where_it_is_when_a_folder_cannot_be_read() {
         let (mut app, root) = sample();
         let folder = app.folder.clone();
-        let large = root.path().join("large");
+        let large = root.path().join("folder/large");
         fs::set_permissions(&large, fs::Permissions::from_mode(0o000)).unwrap();
 
         press(&mut app, &[KeyCode::Tab, KeyCode::Enter]);
@@ -339,6 +498,116 @@ mod tests {
         let grown: Vec<_> = app.tank.swimmers().iter().map(|it| it.grown).collect();
         assert_eq!(grown.len(), 1);
         assert!(grown[0] >= 21_000_000, "{grown:?}");
+    }
+
+    #[test]
+    fn moves_nothing_without_a_yes() {
+        let (mut app, _root) = sample();
+        let folder = app.folder.clone();
+        press(&mut app, &[KeyCode::Char('t')]);
+        assert!(app.message.clone().unwrap().contains("basket is empty"));
+        press(&mut app, &[KeyCode::Char(' ')]);
+        assert!(app.message.clone().unwrap().starts_with("Tab selects"));
+
+        let into_basket = [KeyCode::Tab, KeyCode::Char(' ')];
+        press(&mut app, &into_basket);
+        assert!(app.tank.swimmers()[0].is_hooked && !app.tank.swimmers()[1].is_hooked);
+        for key in ['n', 'x', '\n'].map(KeyCode::Char).into_iter().chain([
+            KeyCode::Enter,
+            KeyCode::Backspace,
+            KeyCode::Esc,
+        ]) {
+            press(&mut app, &[KeyCode::Char('t'), key]);
+            app.clean();
+            assert_eq!(app.basket.items().len(), 1, "{key:?}");
+            press(&mut app, &[KeyCode::Esc]);
+            assert!(app.cleanup.is_none());
+        }
+        assert!(folder.join("large/inside").exists());
+    }
+
+    #[test]
+    fn moves_the_basket_after_a_yes() {
+        let (mut app, folder, root) = full();
+        press(
+            &mut app,
+            &[KeyCode::Tab, KeyCode::Char('T'), KeyCode::Char('Y')],
+        );
+        assert_eq!(result(&app), Some((0, 0)));
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(app.cleanup.is_some(), "it is not done yet");
+        app.clean();
+        wait(&mut app);
+        assert_eq!(result(&app), Some((1, 0)));
+
+        assert!(!folder.join("large").exists());
+        let trash = root.path().join("home/.local/share/Trash/files");
+        assert!(trash.join("large/inside").exists());
+        assert_eq!(app.tank.entries().len(), 1);
+        app.clean();
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(result(&app), None);
+        assert_eq!(selected(&app), None);
+    }
+
+    #[test]
+    fn moves_everything_in_the_basket() {
+        let (mut app, _root) = sample();
+        let space = KeyCode::Char(' ');
+        press(&mut app, &[KeyCode::Tab, space, KeyCode::Tab, space]);
+
+        assert_eq!(clean_up(&mut app), Some((2, 0)));
+
+        assert_eq!(app.tank.entries().len(), 0);
+        assert_eq!(fs::read_dir(&app.folder).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_basket_goes_with_the_user_to_other_folders() {
+        let (mut app, folder, _root) = full();
+
+        press(&mut app, &[KeyCode::Enter]);
+        wait(&mut app);
+        assert!(app.tank.swimmers()[0].is_hooked, "it moves with its folder");
+        press(&mut app, &[KeyCode::Tab, KeyCode::Char(' ')]);
+        let message = app.message.clone().unwrap();
+        assert!(message.starts_with("It stays: it is in the basket already"));
+
+        assert_eq!(clean_up(&mut app), Some((1, 0)));
+        assert_eq!(app.folder, folder, "the folder it was in is gone");
+    }
+
+    #[test]
+    fn the_question_can_take_items_out() {
+        let (mut app, _root) = sample();
+        let space = KeyCode::Char(' ');
+        press(&mut app, &[KeyCode::Tab, space, KeyCode::Tab, space]);
+        let row = |app: &App| match app.cleanup {
+            Some(Cleanup::Question(index)) => Some(index),
+            _ => None,
+        };
+
+        press(&mut app, &[KeyCode::Char('t'), KeyCode::Down]);
+        assert_eq!(row(&app), Some(1));
+        press(&mut app, &[KeyCode::Tab, KeyCode::Up]);
+        assert_eq!(row(&app), Some(1));
+        press(&mut app, &[space]);
+        assert_eq!(row(&app), Some(0));
+        assert_eq!(app.basket.items()[0].entry.name, "large");
+        assert!(!app.tank.swimmers()[1].is_hooked);
+        press(&mut app, &[space]);
+        assert_eq!(row(&app), None, "there is nothing to ask");
+    }
+
+    #[test]
+    fn tells_what_stayed() {
+        let (mut app, folder, _root) = full();
+        fs::write(folder.join("large/new"), "written after the scan").unwrap();
+
+        assert_eq!(clean_up(&mut app), Some((0, 1)));
+        assert!(folder.join("large/new").exists());
+        press(&mut app, &[KeyCode::Esc, KeyCode::Tab, KeyCode::Char(' ')]);
+        assert_eq!(app.basket.items().len(), 1, "it was scanned again");
     }
 
     #[test]

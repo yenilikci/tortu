@@ -32,7 +32,9 @@ impl Home {
         let path = env::home_dir().ok_or(Error::NoHome)?;
         let xdg = env::var_os("XDG_DATA_HOME");
         let folder = history::data_folder(&path, xdg, cfg!(target_os = "macos"));
-        let history = History { folder };
+        let history = History {
+            folder: folder.join("tortu/history"),
+        };
         Ok(Self { path, history })
     }
 

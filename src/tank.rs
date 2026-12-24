@@ -16,7 +16,7 @@ use ratatui::{
 
 use crate::{
     animal::{self, Pose, Species},
-    canvas::{Canvas, mix, whole},
+    canvas::{Canvas, Rgb, mix, whole},
     format,
     noise::{hash, share, wander},
     scan::Entry,
@@ -35,6 +35,8 @@ const NAME_WIDTH: usize = 26;
 const PLANKTON: usize = 150;
 /// Seconds between two steps.
 const STEP: f32 = 0.06;
+/// The color of a fishing line.
+const LINE: Rgb = [236.0, 240.0, 244.0];
 
 /// The names of the depths, from the surface to the floor.
 const DEPTHS: [&str; 4] = [" today ", " < 30 days ", " < 1 year ", " > 1 year "];
@@ -48,6 +50,8 @@ pub(crate) struct Swimmer {
     pub(crate) entry: Entry,
     /// How many bytes the entry grew since the last record.
     pub(crate) grown: u64,
+    /// In the basket, which shows as a hook on a line.
+    pub(crate) is_hooked: bool,
     seed: u64,
     /// 0 at the left wall and 1 at the right one.
     x: f32,
@@ -69,6 +73,7 @@ impl Swimmer {
         Self {
             entry,
             grown,
+            is_hooked: false,
             seed,
             x: part("x"),
             y: part("y"),
@@ -174,6 +179,13 @@ impl Tank {
         self.swimmers.iter().map(|swimmer| &swimmer.entry)
     }
 
+    /// Puts the entries that `is_hooked` accepts on a hook, and frees the rest.
+    pub(crate) fn hook(&mut self, is_hooked: impl Fn(&Entry) -> bool) {
+        for swimmer in &mut self.swimmers {
+            swimmer.is_hooked = is_hooked(&swimmer.entry);
+        }
+    }
+
     /// Whether an entry grew since the last record.
     pub(crate) fn has_growth(&self) -> bool {
         self.swimmers.iter().any(|it| it.grown > 0)
@@ -255,14 +267,15 @@ impl Tank {
         poses
     }
 
-    /// Moves every animal but the selected one, which waits to be read.
+    /// Moves every animal but the selected one, which waits to be read, and the
+    /// ones on a hook.
     pub(crate) fn swim(&mut self, area: Rect, selected: Option<usize>, now: SystemTime) {
         self.time += STEP;
         // Nobody makes room for plankton, also while it is selected.
         let poses = self.poses(area, selected.filter(|it| *it < ANIMALS), now);
         let species: Vec<_> = self.swimmers.iter().map(|it| it.species(now)).collect();
         for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
-            if Some(index) == selected {
+            if Some(index) == selected || swimmer.is_hooked {
                 swimmer.rest();
                 continue;
             }
@@ -331,10 +344,14 @@ impl Tank {
                 (None, false) => 0.02 + 0.08 * deep,
             };
             let species = swimmer.species(now);
+            if swimmer.is_hooked {
+                draw_line(&mut canvas, pose);
+            }
             animal::draw(&mut canvas, species, pose, |color| mix(color, water, blur));
             // A larger window has room for more names.
             let names = usize::from(area.width) * usize::from(area.height) / 700;
-            if index < names.clamp(3, 10) || grown.contains(&index) || is_selected {
+            let has_name = index < names.clamp(3, 10) || grown.contains(&index);
+            if has_name || swimmer.is_hooked || is_selected {
                 let high = pose.high(species);
                 let sides = [pose.y + high + 0.8, pose.y - high - 1.2];
                 labels.push((is_selected, (pose.x, pose.length / 2.0), sides, swimmer));
@@ -345,10 +362,10 @@ impl Tank {
         for (name, line) in DEPTHS.iter().zip(lines) {
             buffer.set_string(area.x, area.y + whole(line), name, colors.quiet());
         }
-        // The selected animal and what grew get the best places, then the
-        // largest.
+        // The selected animal gets the best place, then what is in the basket
+        // and what grew, and then the largest.
         labels.reverse();
-        labels.sort_by_key(|(is_selected, .., swimmer)| (!is_selected, swimmer.grown == 0));
+        labels.sort_by_key(|(is_selected, .., it)| (!is_selected, !it.is_hooked, it.grown == 0));
         let mut taken: Vec<Rect> = Vec::new();
         for (is_selected, (x, half), sides, swimmer) in labels {
             let name = match selected {
@@ -410,6 +427,15 @@ impl Tank {
     }
 }
 
+/// Draws a fishing line from above the water to the mouth of an animal.
+fn draw_line(canvas: &mut Canvas, pose: &Pose) {
+    let mouth = pose.x + pose.facing * pose.length * 0.5;
+    for row in 0..whole(pose.y) {
+        canvas.symbol(mouth, row.into(), '│', LINE);
+    }
+    canvas.symbol(mouth, pose.y, '╯', LINE);
+}
+
 /// The name and the size of an animal, to show next to it, and its growth.
 fn label(swimmer: &Swimmer, name: Style, colors: Colors) -> Line<'static> {
     let entry = &swimmer.entry;
@@ -421,6 +447,9 @@ fn label(swimmer: &Swimmer, name: Style, colors: Colors) -> Line<'static> {
     if swimmer.grown > 0 {
         let change = format::change(0, swimmer.grown);
         spans.push(Span::styled(format!(" {change} "), colors.growth()));
+    }
+    if swimmer.is_hooked {
+        spans.push(Span::styled(" in the basket ", colors.selected()));
     }
     Line::from(spans)
 }
@@ -732,6 +761,26 @@ mod tests {
         assert!(poses[35].girth > 1.2 && (poses[34].girth - 1.0).abs() < 0.01);
         let picture = picture(&tank, AREA, None, Colors::None);
         assert!(row_of(&picture, " file-35  89.9 MB  +35.0 kB ").is_some());
+    }
+
+    #[test]
+    fn what_is_in_the_basket_hangs_on_a_line() {
+        let mut tank = tank(&[("a.zip", 9 * GB, 5), ("b", 90_000, 5)]);
+        let text = " b  90.0 kB  in the basket ";
+        assert!(row_of(&picture(&tank, AREA, None, Colors::All), text).is_none());
+
+        tank.hook(|entry| entry.name == "b");
+
+        let place = (tank.swimmers[1].x, tank.swimmers[1].y);
+        for _ in 0..20 {
+            tank.swim(AREA, None, Entry::now());
+        }
+        assert_eq!(place, (tank.swimmers[1].x, tank.swimmers[1].y));
+        for colors in [Colors::All, Colors::None] {
+            let picture = picture(&tank, AREA, None, colors);
+            assert!(row_of(&picture, text).is_some());
+            assert!(picture[0].contains('│'), "{}", picture[0]);
+        }
     }
 
     #[test]

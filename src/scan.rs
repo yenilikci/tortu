@@ -23,7 +23,7 @@ const BLOCK_BYTES: u64 = 512;
 pub(crate) const LARGE_BYTES: u64 = 10_000_000;
 
 /// A direct child of the scanned folder, with everything inside it added up.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub(crate) name: OsString,
     pub(crate) is_dir: bool,
@@ -35,6 +35,46 @@ pub(crate) struct Entry {
     pub(crate) modified: Option<SystemTime>,
     /// The entry and everything inside it that takes [`LARGE_BYTES`] or more.
     pub(crate) large: Vec<Large>,
+    pub(crate) stamp: Stamp,
+}
+
+/// Tells whether an entry is still what the scan saw. Two stamps are equal if
+/// it is the same file or folder, and nothing in it was added, removed, renamed
+/// or written in between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    /// The disk and the number of the file on it, which a new file with the
+    /// same name does not have.
+    id: (u64, u64),
+    /// Files and folders, with the entry itself.
+    items: u64,
+    /// Unlike the size of an entry, it counts every hard link, so it does not
+    /// depend on what was scanned before.
+    bytes: u64,
+    /// The newest change to anything, in seconds and nanoseconds. A program can
+    /// set the date of a file back, but not this one.
+    changed: (i64, i64),
+    /// What the scan left out, so nobody knows what is in it.
+    pub(crate) left_out: u64,
+}
+
+impl Stamp {
+    fn new(metadata: &Metadata) -> Self {
+        let id = (metadata.dev(), metadata.ino());
+        let mut stamp = Self {
+            id,
+            ..Self::default()
+        };
+        stamp.add(metadata);
+        stamp
+    }
+
+    fn add(&mut self, metadata: &Metadata) {
+        self.items += 1;
+        self.bytes += metadata.blocks() * BLOCK_BYTES;
+        let changed = (metadata.ctime(), metadata.ctime_nsec());
+        self.changed = self.changed.max(changed);
+    }
 }
 
 #[cfg(test)]
@@ -54,12 +94,13 @@ impl Entry {
             bytes,
             modified: Some(Self::now() - age),
             large: Vec::new(),
+            stamp: Stamp::default(),
         }
     }
 }
 
 /// A file or folder that takes at least [`LARGE_BYTES`].
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Large {
     pub(crate) path: PathBuf,
     pub(crate) bytes: u64,
@@ -125,6 +166,21 @@ pub(crate) fn start(root: &Path) -> io::Result<Scan> {
     })
 }
 
+/// Looks at one file or folder again, as a scan does.
+///
+/// # Errors
+///
+/// Returns an error if it is not there any more or cannot be inspected.
+pub(crate) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    let metadata = fs::symlink_metadata(path)?;
+    // Without a receiver, the scanner would stop. The stamp has the number of
+    // what was left out, and nobody needs the names.
+    let (events, _receiver) = mpsc::channel();
+    let mut scanner = Scanner::new(metadata.dev(), events);
+    let entry = scanner.measure(path.to_path_buf(), &metadata);
+    Ok(entry.ok().map(|entry| entry.stamp))
+}
+
 /// The [`Scan`] was dropped, so nobody needs the rest.
 #[derive(Debug)]
 struct Stopped;
@@ -133,6 +189,8 @@ struct Scanner {
     device: u64,
     /// Files with more than one hard link that are already in a size.
     counted: HashSet<(u64, u64)>,
+    /// How many things were left out so far.
+    left_out: u64,
     events: Sender<Event>,
     is_stopped: Arc<AtomicBool>,
 }
@@ -150,6 +208,7 @@ impl Scanner {
         Self {
             device,
             counted: HashSet::new(),
+            left_out: 0,
             events,
             is_stopped: Arc::default(),
         }
@@ -158,22 +217,25 @@ impl Scanner {
     fn run(&mut self, root: &Path, items: ReadDir) -> Result<(), Stopped> {
         for item in items {
             if let Some((item, metadata)) = self.inspect(root, item)? {
-                let entry = self.measure(&item, &metadata)?;
+                let entry = self.measure(item.path(), &metadata)?;
                 self.send(Event::Entry(entry))?;
             }
         }
         Ok(())
     }
 
-    /// Adds up `item` and, for a folder, everything below it.
-    fn measure(&mut self, item: &DirEntry, metadata: &Metadata) -> Result<Entry, Stopped> {
+    /// Adds up the item at `path` and, for a folder, everything below it.
+    fn measure(&mut self, path: PathBuf, metadata: &Metadata) -> Result<Entry, Stopped> {
         let is_dir = metadata.is_dir();
+        let name = path.file_name().unwrap_or_default().to_os_string();
+        let mut stamp = Stamp::new(metadata);
+        let left_out = self.left_out;
         let mut newest = None;
         let mut large = Vec::new();
         // The entry itself, then every folder below it. A list instead of
         // recursion: deep folders must not overflow the stack.
         let mut folders = vec![Folder {
-            path: item.path(),
+            path,
             parent: 0,
             bytes: self.allocated(metadata),
         }];
@@ -190,6 +252,7 @@ impl Scanner {
                             continue;
                         };
                         let (path, bytes) = (item.path(), self.allocated(&metadata));
+                        stamp.add(&metadata);
                         if metadata.is_dir() {
                             folders.push(Folder {
                                 path,
@@ -218,19 +281,21 @@ impl Scanner {
         let bytes = folders[0].bytes;
         let folders = folders.into_iter().filter(|it| it.bytes >= LARGE_BYTES);
         large.extend(folders.map(|Folder { path, bytes, .. }| Large { path, bytes }));
+        stamp.left_out = self.left_out - left_out;
         Ok(Entry {
-            name: item.file_name(),
+            name,
             is_dir,
             bytes,
             modified: newest.or_else(|| metadata.modified().ok()),
             large,
+            stamp,
         })
     }
 
     /// Reads the metadata of `item`, or reports why it does not count.
     /// Does not follow symbolic links.
     fn inspect(
-        &self,
+        &mut self,
         folder: &Path,
         item: io::Result<DirEntry>,
     ) -> Result<Option<(DirEntry, Metadata)>, Stopped> {
@@ -264,7 +329,7 @@ impl Scanner {
         metadata.blocks() * BLOCK_BYTES
     }
 
-    fn skip_unreadable(&self, path: PathBuf, error: io::Error) -> Result<(), Stopped> {
+    fn skip_unreadable(&mut self, path: PathBuf, error: io::Error) -> Result<(), Stopped> {
         // Deleted while the scan was running: nothing is left to count.
         if error.kind() == io::ErrorKind::NotFound {
             return Ok(());
@@ -272,7 +337,8 @@ impl Scanner {
         self.skip(path, SkipReason::Unreadable(error))
     }
 
-    fn skip(&self, path: PathBuf, reason: SkipReason) -> Result<(), Stopped> {
+    fn skip(&mut self, path: PathBuf, reason: SkipReason) -> Result<(), Stopped> {
+        self.left_out += 1;
         self.send(Event::Skipped(Skipped { path, reason }))
     }
 
@@ -423,6 +489,43 @@ mod tests {
         assert_eq!(entries[0].modified, Some(newest));
     }
 
+    #[test]
+    fn a_stamp_tells_whether_something_changed() {
+        let root = tempdir().unwrap();
+        let at = |path: &str| root.path().join(path);
+        fs::create_dir_all(at("folder/sub")).unwrap();
+        fs::write(at("folder/sub/a"), "one").unwrap();
+        fs::write(at("folder/b"), "two").unwrap();
+        // Counted with the file before it, so its size depends on the scan.
+        fs::hard_link(at("folder/b"), at("before")).unwrap();
+        let (entries, _) = scan(root.path());
+        let folder = at("folder");
+        let entry = entries.iter().find(|it| it.is_dir).unwrap();
+        assert_eq!(stamp(&folder).unwrap(), Some(entry.stamp));
+
+        let changes: [(&str, &dyn Fn() -> io::Result<()>); 6] = [
+            ("written", &|| fs::write(at("folder/sub/a"), "six")),
+            ("dated back", &|| {
+                File::open(at("folder/sub/a"))?.set_modified(SystemTime::UNIX_EPOCH)
+            }),
+            ("added", &|| fs::write(at("folder/sub/c"), "")),
+            ("renamed", &|| {
+                fs::rename(at("folder/sub/c"), at("folder/sub/d"))
+            }),
+            ("removed", &|| fs::remove_file(at("folder/sub/d"))),
+            ("replaced", &|| {
+                fs::rename(&folder, at("old"))?;
+                fs::create_dir_all(at("folder/sub"))
+            }),
+        ];
+        for (name, change) in changes {
+            let before = stamp(&folder).unwrap();
+            change().unwrap();
+            assert_ne!(stamp(&folder).unwrap(), before, "{name}");
+        }
+        assert!(stamp(&at("missing")).is_err());
+    }
+
     /// Scans a folder whose subfolder `locked` has the permissions `mode`, and
     /// returns what was skipped, relative to `locked`.
     fn skipped_with_mode(mode: u32) -> Vec<PathBuf> {
@@ -437,6 +540,7 @@ mod tests {
         fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].stamp.left_out, 1);
         skipped
             .into_iter()
             .map(|item| {
@@ -460,7 +564,7 @@ mod tests {
     #[test]
     fn reports_an_error_in_the_middle_of_a_listing() {
         let (events, receiver) = mpsc::channel();
-        let scanner = Scanner::new(0, events);
+        let mut scanner = Scanner::new(0, events);
         let error = io::ErrorKind::PermissionDenied.into();
 
         let item = scanner.inspect(Path::new("folder"), Err(error)).unwrap();
@@ -474,7 +578,7 @@ mod tests {
     #[test]
     fn does_not_report_what_was_deleted_during_the_scan() {
         let (events, receiver) = mpsc::channel();
-        let scanner = Scanner::new(0, events);
+        let mut scanner = Scanner::new(0, events);
 
         let gone = io::ErrorKind::NotFound.into();
         scanner.skip_unreadable("gone".into(), gone).unwrap();
@@ -518,7 +622,7 @@ mod tests {
         let item = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
         let metadata = item.metadata().unwrap();
 
-        assert!(scanner.measure(&item, &metadata).is_err());
+        assert!(scanner.measure(item.path(), &metadata).is_err());
     }
 
     #[test]

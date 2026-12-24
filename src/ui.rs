@@ -12,21 +12,27 @@ use ratatui::{
 };
 
 use crate::{
-    app::App,
-    format,
+    app::{App, Cleanup},
+    format, review,
     scan::Entry,
     tank::{self, Swimmer},
     theme::Colors,
 };
 
-const KEYS: [(&str, &str); 6] = [
+/// The keys, the most important first, because a narrow window has no room for
+/// the last ones.
+const KEYS: [(&str, &str); 8] = [
     ("Tab", "next"),
     ("Enter", "open"),
     ("Backspace", "up"),
-    ("Esc", "clear"),
+    ("Space", "basket"),
+    TRASH,
     ("L", "list"),
     ("Q", "quit"),
+    ("Esc", "clear"),
 ];
+/// Shown only when something is in the basket.
+const TRASH: (&str, &str) = ("T", "trash");
 
 /// How to read the picture, while no entry is selected.
 const LEGEND: [(&str, &str); 4] = [
@@ -38,9 +44,11 @@ const LEGEND: [(&str, &str); 4] = [
 
 /// The width of a bar in the list.
 const BAR: usize = 12;
+/// The columns in a row of the list before the name.
+pub(crate) const BEFORE_NAME: usize = 1 + 8 + 2 + BAR + 2 + 9 + 1 + 1;
 
 /// The header, the water, the facts and the keys.
-fn areas(area: Rect) -> [Rect; 4] {
+pub(crate) fn areas(area: Rect) -> [Rect; 4] {
     let line = Constraint::Length(1);
     Layout::vertical([line, Constraint::Fill(1), line, line]).areas(area)
 }
@@ -51,9 +59,18 @@ pub(crate) fn water(area: Rect) -> Rect {
 }
 
 pub(crate) fn draw(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
-    let [header, main, info, help] = areas(frame.area());
     let colors = app.colors;
     frame.render_widget(Block::new().style(colors.quiet()), frame.area());
+    match &app.cleanup {
+        None => draw_folder(frame, app, now),
+        Some(Cleanup::Question(selected)) => review::ask(frame, app, *selected, now),
+        Some(Cleanup::Answer(report)) => review::tell(frame, app, report),
+    }
+}
+
+fn draw_folder(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
+    let [header, main, info, help] = areas(frame.area());
+    let colors = app.colors;
     draw_header(frame, header, app);
     let is_list = app.shows_list || !tank::fits(main);
     if is_list {
@@ -68,8 +85,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
         (None, None) => legend(app, is_list, info.width),
     };
     frame.render_widget(line, info);
-    let keys = pairs(&KEYS, " ", colors.strong(), colors.quiet());
-    frame.render_widget(keys, help);
+    let has_basket = !app.basket.items().is_empty();
+    let keys = KEYS.into_iter().filter(|key| has_basket || *key != TRASH);
+    frame.render_widget(key_line(keys.collect(), colors, help.width), help);
 }
 
 /// The folder on the left, and what the scan found on the right.
@@ -78,11 +96,15 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let count = app.tank.entries().len();
     let mut facts = vec![
         Span::styled(format::size(total(app)), colors.number()),
-        Span::raw(format!(
-            "  {count} item{} ",
-            if count == 1 { "" } else { "s" }
-        )),
+        Span::raw(format!("  {} ", format::items(count))),
     ];
+    let basket = app.basket.items().len();
+    if basket > 0 {
+        let size = format::size(app.basket.bytes());
+        let text = format!(" basket: {basket}, {size} ");
+        facts.insert(0, Span::styled(text, colors.selected()));
+        facts.insert(1, Span::raw("  "));
+    }
     if !app.skipped.is_empty() {
         let count = app.skipped.len();
         facts.push(Span::raw(format!(" {count} not counted ")));
@@ -109,14 +131,18 @@ fn legend(app: &App, is_list: bool, width: u16) -> Line<'static> {
     let sign = if is_list { "+" } else { "fat" };
     let growth = since.iter().map(|since| (sign, since.as_str()));
     let picture = LEGEND.into_iter().filter(|_| !is_list);
-    let mut words: Vec<_> = growth.chain(picture).collect();
-    loop {
-        let line = pairs(&words, " = ", app.colors.quiet(), app.colors.strong());
-        if line.width() <= width.into() {
-            return line;
-        }
-        words.pop();
-    }
+    let words = growth.chain(picture).collect();
+    pairs(
+        words,
+        " = ",
+        [app.colors.quiet(), app.colors.strong()],
+        width,
+    )
+}
+
+/// The keys and what they do.
+pub(crate) fn key_line(keys: Vec<(&str, &str)>, colors: Colors, width: u16) -> Line<'static> {
+    pairs(keys, " ", [colors.strong(), colors.quiet()], width)
 }
 
 /// Since when something here grew, or nothing if nothing did.
@@ -125,21 +151,28 @@ fn since(app: &App) -> Option<Date> {
     Some(baseline.day)
 }
 
-/// Pairs of words in two styles, on one line.
+/// Pairs of words in two styles, as many as fit on one line.
 fn pairs(
-    words: &[(&str, &str)],
+    mut words: Vec<(&str, &str)>,
     between: &'static str,
-    first: Style,
-    second: Style,
+    [first, second]: [Style; 2],
+    width: u16,
 ) -> Line<'static> {
-    let spans = words.iter().flat_map(|(one, other)| {
-        [
-            Span::styled(format!(" {one}"), first),
-            Span::raw(between),
-            Span::styled(format!("{other}  "), second),
-        ]
-    });
-    spans.collect()
+    loop {
+        let spans = words.iter().flat_map(|(one, other)| {
+            [
+                Span::styled(format!(" {one}"), first),
+                Span::raw(between),
+                Span::styled(format!("{other}  "), second),
+            ]
+        });
+        let line: Line<'_> = spans.collect();
+        // The two spaces at the end need no room.
+        if line.width() <= usize::from(width) + 2 {
+            return line;
+        }
+        words.pop();
+    }
 }
 
 /// What is known about the selected entry.
@@ -153,13 +186,15 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         }
         _ => String::new(),
     };
+    let hint = app.basket.hint(&app.folder.join(&entry.name), entry);
+    let meaning = hint.unwrap_or_else(|| tank::species(entry, now).meaning().into());
     Line::from(vec![
         Span::styled(format!(" {name} "), colors.selected()),
         Span::styled(format!("  {}", format::size(entry.bytes)), colors.number()),
         Span::styled(growth, colors.growth()),
         Span::raw(format!("  {percent}% of this folder")),
         Span::styled(format!("  {}", age(entry, now)), colors.strong()),
-        Span::raw(format!("  {}", tank::species(entry, now).meaning())),
+        Span::raw(format!("  {meaning}")),
     ])
 }
 
@@ -167,36 +202,53 @@ fn age(entry: &Entry, now: SystemTime) -> String {
     format::age(entry.modified, now)
 }
 
-/// The same entries as text, one page at a time.
+/// The same entries as text.
 fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App, now: SystemTime) {
-    let height = usize::from(area.height).max(1);
-    let selected = app.position();
-    let start = selected.unwrap_or_default() / height * height;
-    let largest = app
-        .tank
-        .entries()
-        .next()
-        .map_or(1, |entry| entry.bytes.max(1));
-    let page = app.tank.swimmers().iter().enumerate().skip(start);
-    for ((index, swimmer), row) in page.zip(area.rows()) {
-        let is_selected = Some(index) == selected;
-        let mut line = list_row(&swimmer.entry, is_selected, largest, app.colors, now);
+    let rows = app.tank.swimmers().iter().map(|swimmer| {
+        let mut notes = Vec::new();
         if swimmer.grown > 0 {
             let change = format!(" {}", format::change(0, swimmer.grown));
-            line.push_span(Span::styled(change, app.colors.growth()));
+            notes.push(Span::styled(change, app.colors.growth()));
         }
+        if swimmer.is_hooked {
+            notes.push(Span::raw("  in the basket"));
+        }
+        (&swimmer.entry, format::name(&swimmer.entry), notes)
+    });
+    draw_rows(frame, area, rows, app.position(), app.colors, now);
+}
+
+/// Entries with their names and notes, largest first. Shows the page of the
+/// selected one.
+pub(crate) fn draw_rows<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: impl Iterator<Item = (&'a Entry, String, Vec<Span<'static>>)>,
+    selected: Option<usize>,
+    colors: Colors,
+    now: SystemTime,
+) {
+    let height = usize::from(area.height).max(1);
+    let start = selected.unwrap_or_default() / height * height;
+    let mut rows = rows.enumerate().peekable();
+    let largest = rows.peek().map_or(1, |(_, (entry, ..))| entry.bytes.max(1));
+    for ((index, (entry, name, notes)), row) in rows.skip(start).zip(area.rows()) {
+        let is_selected = Some(index) == selected;
+        let mut line = list_row(entry, &name, is_selected, largest, colors, now);
+        line.extend(notes);
         frame.render_widget(line, row);
     }
 }
 
 fn list_row(
     entry: &Entry,
+    name: &str,
     is_selected: bool,
     largest: u64,
     colors: Colors,
     now: SystemTime,
 ) -> Line<'static> {
-    let (mark, name, number, text) = if is_selected {
+    let (mark, strong, number, text) = if is_selected {
         let style = colors.selected();
         (">", style, style, style)
     } else {
@@ -207,12 +259,12 @@ fn list_row(
     Line::from(vec![
         Span::styled(format!("{mark}{:>8}  ", format::size(entry.bytes)), number),
         Span::styled(format!("{bar:<BAR$}  {:<9} ", age(entry, now)), text),
-        Span::styled(format!(" {} ", format::name(entry)), name),
+        Span::styled(format!(" {name} "), strong),
     ])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use tempfile::{TempDir, tempdir};
 
@@ -224,7 +276,7 @@ mod tests {
     };
 
     /// An aquarium of an empty folder, with entries that are not on the disk.
-    fn app(entries: &[(&str, u64, u64)]) -> (App, TempDir) {
+    pub(crate) fn app(entries: &[(&str, u64, u64)]) -> (App, TempDir) {
         let root = tempdir().unwrap();
         let mut app = App::open(root.path(), None).unwrap();
         app.is_scanning = false;
@@ -234,7 +286,7 @@ mod tests {
         (app, root)
     }
 
-    fn picture(app: &App, width: u16, height: u16) -> Vec<String> {
+    pub(crate) fn picture(app: &App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| draw(frame, app, Entry::now()))
@@ -283,6 +335,31 @@ mod tests {
 
         let expected = " a.txt   3.0 MB  75% of this folder  3 months  clownfish: a document";
         assert_eq!(facts.trim_end(), expected);
+    }
+
+    #[test]
+    fn shows_what_is_in_the_basket() {
+        let (mut app, _root) = app(&[("a.txt", 3_000_000, 90), ("target/", 2_000_000, 3)]);
+        let rows = picture(&app, 80, 30);
+        let keys = " Tab next   Enter open   Backspace up   Space basket   L list   Q quit";
+        assert_eq!(rows[29].trim_end(), keys);
+
+        let entry = Entry::example("target/", 2_000_000, 3);
+        app.basket.toggle(&app.folder, &entry).unwrap();
+        app.tank.hook(|entry| entry.is_dir);
+        std::fs::write(app.folder.join("Cargo.toml"), "").unwrap();
+        app.selected = Some("target".into());
+
+        let rows = picture(&app, 80, 30);
+        let facts = " basket: 1, 2.0 MB   5.0 MB  2 items ";
+        assert!(rows[0].ends_with(facts), "{}", rows[0]);
+        assert!(rows[28].contains("  can be built again"), "{}", rows[28]);
+        let keys =
+            " Tab next   Enter open   Backspace up   Space basket   T trash   L list   Q quit";
+        assert_eq!(rows[29], keys);
+        app.shows_list = true;
+        let rows = picture(&app, 80, 30);
+        assert!(rows[2].contains(" target/   in the basket"), "{}", rows[2]);
     }
 
     #[test]

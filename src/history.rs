@@ -211,12 +211,11 @@ impl History {
 /// Where this system keeps the data of programs. `xdg` is `XDG_DATA_HOME`,
 /// which counts only as a full path.
 pub(crate) fn data_folder(home: &Path, xdg: Option<OsString>, is_macos: bool) -> PathBuf {
-    let base = match xdg.map(PathBuf::from).filter(|path| path.is_absolute()) {
+    match xdg.map(PathBuf::from).filter(|path| path.is_absolute()) {
         _ if is_macos => home.join("Library/Application Support"),
         Some(xdg) => xdg,
         None => home.join(".local/share"),
-    };
-    base.join("tortu/history")
+    }
 }
 
 /// The day in a file name like `2026-12-24.tsv`, or nothing for other files.
@@ -270,7 +269,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::scan::Large;
+    use crate::scan::{Large, Stamp};
 
     fn record(total: u64) -> Record {
         Record {
@@ -298,6 +297,7 @@ mod tests {
                 bytes: 30,
                 modified: None,
                 large: vec![large("/home/work", 30), large("/home/work/disk", 20)],
+                stamp: Stamp::default(),
             },
             Entry {
                 name: "note".into(),
@@ -305,6 +305,7 @@ mod tests {
                 bytes: 5,
                 modified: None,
                 large: Vec::new(),
+                stamp: Stamp::default(),
             },
         ];
         let denied = SkipReason::Unreadable(io::ErrorKind::PermissionDenied.into());
@@ -440,14 +441,11 @@ mod tests {
         let folder = |xdg: Option<&str>, is_macos| {
             data_folder(Path::new("/home"), xdg.map(OsString::from), is_macos)
         };
-        let macos = Path::new("/home/Library/Application Support/tortu/history");
-        let linux = Path::new("/home/.local/share/tortu/history");
+        let macos = Path::new("/home/Library/Application Support");
+        let linux = Path::new("/home/.local/share");
         assert_eq!(folder(Some("/data"), true), macos);
         assert_eq!(folder(None, false), linux);
         assert_eq!(folder(Some("relative"), false), linux);
-        assert_eq!(
-            folder(Some("/data"), false),
-            Path::new("/data/tortu/history")
-        );
+        assert_eq!(folder(Some("/data"), false), Path::new("/data"));
     }
 }

@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `tortu [folder]` shows a folder as an aquarium. Depth is age, length is size, and each kind of file is another animal. The keys select an entry, open folders and switch to a list. What grew since the last record is fatter and shows by how much.
+- A clean-up in the aquarium: `Space` puts an entry into the basket, and `T` shows the basket and moves it to the Trash after a yes. What changed after the scan, what tortu cannot read and what another program needs stays where it is.
 - `tortu scan` lists the entries of a folder by the space they take on disk.
 - `tortu record` saves one record a day of what is large in the home folder, and shows how the total changed and which files and folders explain it.
 - `tortu summary` shows the last change at once, for the start of a terminal, and makes the record of today in the background.

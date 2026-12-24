@@ -12,16 +12,19 @@ use clap::{Parser, Subcommand};
 
 mod animal;
 mod app;
+mod basket;
 mod canvas;
 mod format;
 mod growth;
 mod history;
 mod noise;
 mod report;
+mod review;
 mod scan;
 mod scene;
 mod tank;
 mod theme;
+mod trash;
 mod ui;
 
 #[cfg(not(unix))]

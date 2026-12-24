@@ -4,7 +4,9 @@
 
 Shows what is filling your disk as a terminal aquarium and helps you clean it up safely
 
-> **Early development.** The aquarium, `tortu scan`, `tortu record` and `tortu summary` work. The clean-up is not built yet.
+tortu never deletes a file. The clean-up only moves what you picked to the Trash, and only after you say yes.
+
+> **Early development.** Everything described here works, but there is no release yet.
 
 ## Install
 
@@ -21,7 +23,7 @@ cargo install --locked --path tortu
 tortu ~/Downloads
 ```
 
-![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files and of what grew](docs/aquarium.png)
+![Fish, turtles and a whale in an aquarium, with the names and sizes of the largest files and of what grew. Two turtles hang on fishing lines, because they are in the basket](docs/aquarium.png)
 
 The aquarium is a chart of the folder:
 
@@ -35,11 +37,33 @@ The aquarium is a chart of the folder:
 | `Tab`, `Shift+Tab` or the up and down arrows | Select the next or the previous entry and show its details |
 | `Enter` | Open the selected folder |
 | `Backspace` | Go to the folder above |
+| `Space` | Put the selected entry into the basket, or take it out |
+| `T` | Look at the basket, and move it to the Trash |
 | `Esc` | Select nothing |
 | `L` | Switch between the aquarium and a list without motion |
 | `Q` | Quit |
 
 The aquarium looks best in a terminal with 24-bit colors. It also works with 256 colors, and without colors if `NO_COLOR` is set. In a window smaller than 50 by 17 characters, you see the list.
+
+### Clean up
+
+1. Select an entry and press `Space`. It is in the basket now and hangs on a fishing line. The basket stays with you when you go to other folders.
+2. Press `T`. You see everything in the basket with its path, size and age. `Space` takes something out again.
+3. Press `Y` to move all of it to the Trash. No other key does that, and `Esc` goes back.
+
+The disk has the space again when you empty the Trash. Until then, you can take everything back out of it.
+
+Some things stay where they are, and tortu tells you why:
+
+- What changed after the scan. tortu looks at every file and folder again right before it moves it.
+- Your home folder, the Trash, and every folder that has one of them in it.
+- What is directly in `/`, such as `/usr`, because the system may need it.
+- Folders that tortu cannot read completely.
+- The data of Docker and the simulators of Xcode. They break without it, so tortu shows the command that cleans them up, and does not run it.
+
+If a `target` folder is next to a `Cargo.toml`, or a `node_modules` folder next to a `package.json`, tortu says that it can be made again.
+
+On macOS, the clean-up needs version 15 or newer. On Linux, it works for files on the same disk as the Trash of your home folder.
 
 ### List
 
@@ -89,7 +113,7 @@ On macOS, your terminal may ask for access to some folders. tortu works without 
 ## Privacy and safety
 
 - tortu makes no network connections.
-- The aquarium and `tortu scan` only read. They do not change, move or delete anything.
+- Nothing in tortu deletes your files. Only the clean-up in the aquarium moves them, to the Trash, after you press `Y`. Everything else only reads them.
 - `tortu record` and `tortu summary` write only the records of tortu. They hold names and sizes of your files, stay on your computer, and only your user account can read them.
 - The records are in `~/Library/Application Support/tortu/history` on macOS and `~/.local/share/tortu/history` on Linux (or below `$XDG_DATA_HOME`). Delete that folder to remove them.
 
