@@ -3,7 +3,8 @@
 //! The picture is a chart. Depth is age, so what nobody changed for long is at
 //! the bottom. The kind of an animal tells the kind of the file, and its
 //! length the size. Turtles are folders, which carry what is inside. A fat
-//! animal grew since the last record.
+//! animal grew since the last record. While the sonar is on, the water is dark
+//! and only what it found is bright.
 
 use std::{
     cell::RefCell, cmp::Reverse, collections::HashMap, f32::consts::TAU, ffi::OsString,
@@ -19,11 +20,12 @@ use ratatui::{
 
 use crate::{
     animal::{self, Pose, Species},
-    canvas::{Canvas, Rgb, mix, whole},
+    canvas::{Canvas, Rgb, darken, lighten, mix, whole},
     format,
     noise::{hash, share, wander},
     scan::Entry,
     scene::{self, SURFACE, Scenery},
+    search::{Echo, Search},
     theme::Colors,
 };
 
@@ -40,6 +42,12 @@ const PLANKTON: usize = 150;
 const STEP: f32 = 0.06;
 /// The color of a fishing line.
 const LINE: Rgb = [236.0, 240.0, 244.0];
+/// The color of the sound that the sonar sends.
+const SOUND: Rgb = [96.0, 255.0, 190.0];
+/// Seconds between two sounds of the sonar.
+const SILENCE: f32 = 3.6;
+/// How long the sound is, in columns.
+const WAVE: f32 = 9.0;
 
 /// The names of the depths, from the surface to the floor.
 const DEPTHS: [&str; 4] = [" today ", " < 30 days ", " < 1 year ", " > 1 year "];
@@ -55,6 +63,8 @@ pub(crate) struct Swimmer {
     pub(crate) grown: u64,
     /// In the basket, which shows as a hook on a line.
     pub(crate) is_hooked: bool,
+    /// What the sonar heard from it, if it is on.
+    pub(crate) echo: Option<Echo>,
     seed: u64,
     /// 0 at the left wall and 1 at the right one.
     x: f32,
@@ -79,6 +89,7 @@ impl Swimmer {
             entry,
             grown,
             is_hooked: false,
+            echo: None,
             seed,
             x: part("x"),
             y: part("y"),
@@ -171,6 +182,19 @@ impl Swimmer {
     }
 }
 
+/// What the sonar found.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    /// The largest of the entries that it heard something from, as indexes.
+    /// There are at most [`ANIMALS`], and they become animals first.
+    largest: Vec<usize>,
+    /// How many entries fit, and the size of all of them.
+    pub(crate) count: usize,
+    pub(crate) bytes: u64,
+    /// How much fits inside of the folders.
+    pub(crate) inside: usize,
+}
+
 /// Everything that swims in a folder.
 #[derive(Debug, Default)]
 pub(crate) struct Tank {
@@ -183,7 +207,11 @@ pub(crate) struct Tank {
     others: HashMap<OsString, Swimmer>,
     /// Shows an earlier day, which looks like an old photograph.
     pub(crate) is_past: bool,
+    search: Option<Search>,
+    found: Found,
     time: f32,
+    /// When the sonar was turned on.
+    start: f32,
     scenery: RefCell<Scenery>,
 }
 
@@ -206,6 +234,7 @@ impl Tank {
             self.bytes += entry.bytes;
             self.has_growth |= grown > 0;
             let mut swimmer = Swimmer::new(entry, grown);
+            swimmer.echo = self.search.as_ref().and_then(|it| it.echo(&swimmer.entry));
             if let Some(other) = self.others.remove(&swimmer.entry.name) {
                 swimmer.follow(&other);
             }
@@ -213,6 +242,48 @@ impl Tank {
         }
         // Once for all of them, because a folder can have a million entries.
         self.swimmers.sort_by_key(|it| Reverse(it.entry.bytes));
+        self.count_found();
+    }
+
+    /// Turns the sonar on, or lets it look for something else, or turns it off.
+    pub(crate) fn search(&mut self, search: Option<Search>) {
+        if self.search.is_none() {
+            self.start = self.time;
+        }
+        for it in &mut self.swimmers {
+            it.echo = search.as_ref().and_then(|search| search.echo(&it.entry));
+        }
+        self.search = search;
+        self.count_found();
+    }
+
+    fn count_found(&mut self) {
+        let mut found = Found::default();
+        for (index, it) in self.swimmers.iter().enumerate() {
+            let Some(echo) = it.echo else { continue };
+            if found.largest.len() < ANIMALS {
+                found.largest.push(index);
+            }
+            found.inside += echo.inside;
+            if echo.is_match {
+                found.count += 1;
+                found.bytes += it.entry.bytes;
+            }
+        }
+        self.found = found;
+    }
+
+    /// What the sonar found, if it is on.
+    pub(crate) fn found(&self) -> Option<&Found> {
+        self.search.as_ref().map(|_| &self.found)
+    }
+
+    /// The indexes of the entries to look at, largest first: everything, or what
+    /// the sonar heard something from.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = usize> {
+        let swimmers = self.swimmers.iter().enumerate();
+        let rows = swimmers.filter(|(_, it)| self.search.is_none() || it.echo.is_some());
+        rows.map(|(index, _)| index)
     }
 
     /// The size of all entries.
@@ -257,15 +328,21 @@ impl Tank {
     }
 
     /// The entries that are animals, each with its index: the `count` largest
-    /// ones, and the selected one also if it is plankton otherwise.
+    /// ones, and last the selected one if it is plankton otherwise. What the
+    /// sonar found comes before what is larger.
     fn animals(
         &self,
         count: usize,
         selected: Option<usize>,
     ) -> impl Iterator<Item = (usize, &Swimmer)> {
-        let largest = 0..count.min(self.swimmers.len());
-        let selected = selected.filter(|index| *index >= count);
-        let animals = largest.chain(selected);
+        let found = &self.found.largest;
+        let others = (0..self.swimmers.len()).filter(|index| !found.contains(index));
+        let animals = found.iter().copied().chain(others).take(count);
+        let mut animals: Vec<_> = animals.collect();
+        animals.sort_unstable();
+        let selected = selected.filter(|index| !animals.contains(index));
+        animals.extend(selected);
+        let animals = animals.into_iter();
         animals.filter_map(|index| Some((index, self.swimmers.get(index)?)))
     }
 
@@ -332,12 +409,14 @@ impl Tank {
         self.time += STEP;
         // Nobody makes room for plankton, also while it is selected.
         let count = count(area);
-        let poses = self.poses(area, selected.filter(|it| *it < count), now);
         let animals = self.animals(count, None);
-        let species: Vec<_> = animals.map(|(_, it)| it.species(now)).collect();
+        let (animals, species): (Vec<_>, Vec<_>) =
+            animals.map(|(index, it)| (index, it.species(now))).unzip();
+        let poses = self.poses(area, selected.filter(|it| animals.contains(it)), now);
         for (index, swimmer) in self.swimmers.iter_mut().enumerate() {
+            let place = animals.binary_search(&index).ok();
             // What nobody sees does not need to move.
-            if index >= count + PLANKTON && Some(index) != selected {
+            if place.is_none() && index >= count + PLANKTON && Some(index) != selected {
                 continue;
             }
             swimmer.stretch += (1.0 - swimmer.stretch) * 0.12;
@@ -348,10 +427,9 @@ impl Tank {
             let mut danger = None;
             // The larger animals come first, and the smaller ones make room.
             // Plankton has no pose, so it goes where it wants.
-            for (other, kind) in poses.iter().zip(&species).take(index) {
-                let (Some(pose), Some(own)) = (poses.get(index), species.get(index)) else {
-                    break;
-                };
+            let place = place.unwrap_or_default();
+            for (other, kind) in poses.iter().zip(&species).take(place) {
+                let (pose, own) = (&poses[place], &species[place]);
                 let (across, down) = (pose.x - other.x, pose.y - other.y);
                 let wide = f32::midpoint(pose.length, other.length);
                 let high = pose.high(*own) + other.high(*kind);
@@ -395,37 +473,57 @@ impl Tank {
         }
         self.draw_plankton(&mut canvas, (count, selected), &lines, now);
 
-        // The largest are drawn last, and the selected one after them, so they
-        // are never hidden.
-        let (front, back): (Vec<_>, Vec<_>) = self
-            .animals(count, selected)
-            .zip(&poses)
-            .partition(|((index, _), _)| Some(*index) == selected);
-        let grown = self.most_grown(count);
+        // The largest are drawn last, then what the sonar found, and then the
+        // selected one, so they are never hidden.
+        let mut animals: Vec<_> = self.animals(count, selected).zip(&poses).collect();
+        animals.sort_by_key(|((index, it), _)| {
+            (Some(*index) == selected, it.echo.is_some(), Reverse(*index))
+        });
+        let named = self.named(area);
+        let size = (canvas.columns(), canvas.rows());
+        let mut is_dark = false;
         let mut labels = Vec::new();
-        for ((index, swimmer), pose) in back.into_iter().rev().chain(front) {
+        for ((index, swimmer), pose) in animals {
             let is_selected = Some(index) == selected;
+            if !is_dark && (is_selected || swimmer.echo.is_some()) {
+                self.draw_sound(&mut canvas);
+                is_dark = true;
+            }
             let deep = share_of_water(pose.y, canvas.rows());
             let water = scene::water(deep);
             // Water between the animal and the viewer.
-            let blur = match (selected, is_selected) {
-                (_, true) => 0.0,
-                (Some(_), false) => 0.6,
-                (None, false) => 0.02 + 0.08 * deep,
+            let blur = match (swimmer.echo, selected) {
+                _ if is_selected => 0.0,
+                // Only something inside of it fits.
+                (Some(echo), _) if !echo.is_match => 0.5,
+                (Some(_), Some(_)) => 0.3,
+                (None, Some(_)) => 0.6,
+                (_, None) => 0.02 + 0.08 * deep,
             };
+            let echo = 0.35
+                * swimmer
+                    .echo
+                    .map_or(0.0, |_| self.sound(pose.x, pose.y, size));
             let species = swimmer.species(now);
             if swimmer.is_hooked {
                 draw_line(&mut canvas, pose);
             }
-            animal::draw(&mut canvas, species, pose, |color| mix(color, water, blur));
-            // A larger window has room for more names.
-            let names = usize::from(area.width) * usize::from(area.height) / 700;
-            let has_name = index < names.clamp(3, 10) || grown.contains(&index);
-            if has_name || swimmer.is_hooked || is_selected {
+            animal::draw(&mut canvas, species, pose, |color| {
+                lighten(mix(color, water, blur), echo)
+            });
+            if named.contains(&index) || swimmer.is_hooked || is_selected {
                 let high = pose.high(species);
-                let sides = [pose.y + high + 0.8, pose.y - high - 1.2];
-                labels.push((is_selected, (pose.x, pose.length / 2.0), sides, swimmer));
+                labels.push(Label {
+                    swimmer,
+                    is_selected,
+                    x: pose.x,
+                    half: pose.length / 2.0,
+                    sides: [pose.y + high + 0.8, pose.y - high - 1.2],
+                });
             }
+        }
+        if !is_dark {
+            self.draw_sound(&mut canvas);
         }
         if self.is_past {
             canvas.fade();
@@ -435,43 +533,41 @@ impl Tank {
         for (name, line) in DEPTHS.iter().zip(lines) {
             buffer.set_string(area.x, area.y + whole(line), name, colors.quiet());
         }
-        // The selected animal gets the best place, then what is in the basket
-        // and what grew, and then the largest.
         labels.reverse();
-        labels.sort_by_key(|(is_selected, .., it)| (!is_selected, !it.is_hooked, it.grown == 0));
-        let mut taken: Vec<Rect> = Vec::new();
-        for (is_selected, (x, half), sides, swimmer) in labels {
-            let name = match selected {
-                _ if is_selected => colors.selected(),
-                Some(_) => colors.quiet(),
-                None => colors.strong(),
-            };
-            let label = label(swimmer, name, colors);
-            let width = u16::try_from(label.width())
-                .unwrap_or(area.width)
-                .min(area.width);
-            let column = whole(x - f32::from(width) / 2.0).min(area.width - width);
-            // Under the animal, or above it if another name is there. The name
-            // tells the age too, so it goes over the animal before it goes into
-            // another layer.
-            let (top, bottom) = layer(depth(&swimmer.entry, now), &lines);
-            let [under, above] = sides;
-            let inside = |row: f32| row.clamp(top, bottom - 1.0);
-            let place = [under, above, inside(under), inside(above)]
-                .into_iter()
-                .filter(|row| (top..bottom).contains(row))
-                .map(|row| Rect::new(area.x + column, area.y + whole(row), width, 1))
-                .find(|place| !taken.iter().any(|other| other.intersects(*place)));
-            if let Some(place) = place {
-                buffer.set_line(place.x, place.y, &label, width);
-                taken.push(place);
-            }
-            if is_selected {
-                // No other name may cover the selected animal.
-                let (left, top) = (whole(x - half), whole(above + 1.2));
-                let size = (whole(half * 2.0), whole(under).saturating_sub(top));
-                taken.push(Rect::new(area.x + left, area.y + top, size.0, size.1));
-            }
+        draw_labels(labels, area, buffer, colors, |it| {
+            layer(depth(&it.entry, now), &lines)
+        });
+    }
+
+    /// The animals with a name, as indexes. A larger window has room for more.
+    fn named(&self, area: Rect) -> Vec<usize> {
+        let names = usize::from(area.width) * usize::from(area.height) / 700;
+        let names = names.clamp(3, 10);
+        if self.search.is_some() {
+            return self.found.largest.iter().copied().take(names).collect();
+        }
+        (0..names).chain(self.most_grown(count(area))).collect()
+    }
+
+    /// Makes the water dark while the sonar is on, with its sound in it.
+    fn draw_sound(&self, canvas: &mut Canvas) {
+        if self.search.is_none() {
+            return;
+        }
+        let size = (canvas.columns(), canvas.rows());
+        canvas.recolor(|x, y, color| mix(darken(color, 0.55), SOUND, 0.4 * self.sound(x, y, size)));
+    }
+
+    /// How loud the sound of the sonar is at a position, from 0 to 1. It starts
+    /// at the surface and spreads in a circle. A row is as high as two columns.
+    fn sound(&self, x: f32, y: f32, (columns, rows): (f32, f32)) -> f32 {
+        let far = (columns / 2.0).hypot(rows * 2.0) + WAVE;
+        let reach = (self.time - self.start) % SILENCE / SILENCE * far * 1.3;
+        let behind = reach - (x - columns / 2.0).hypot((y - SURFACE) * 2.0);
+        if (0.0..WAVE).contains(&behind) {
+            1.0 - behind / WAVE
+        } else {
+            0.0
         }
     }
 
@@ -482,11 +578,10 @@ impl Tank {
         lines: &Lines,
         now: SystemTime,
     ) {
+        let animals: Vec<_> = self.animals(count, selected).map(|it| it.0).collect();
         let plankton = self.swimmers.iter().enumerate();
-        for (index, swimmer) in plankton.skip(count).take(PLANKTON) {
-            if Some(index) == selected {
-                continue;
-            }
+        let plankton = plankton.filter(|(index, _)| !animals.contains(index));
+        for (_, swimmer) in plankton.take(PLANKTON) {
             let glow = 0.5 + 0.5 * swimmer.phase.sin();
             let y = swimmer.row((0.5, 0.5), lines, now);
             let color = mix(
@@ -496,6 +591,78 @@ impl Tank {
             );
             let symbol = if glow > 0.6 { '*' } else { '·' };
             canvas.symbol(swimmer.x * canvas.columns(), y, symbol, color);
+        }
+    }
+}
+
+/// The name of an animal, and where the animal is.
+struct Label<'a> {
+    swimmer: &'a Swimmer,
+    is_selected: bool,
+    /// The middle of the animal, and half of its length.
+    x: f32,
+    half: f32,
+    /// The rows under and above it.
+    sides: [f32; 2],
+}
+
+/// Writes the names next to the animals, as many as there is room for. `layer`
+/// gives the water of an animal.
+fn draw_labels(
+    mut labels: Vec<Label<'_>>,
+    area: Rect,
+    buffer: &mut Buffer,
+    colors: Colors,
+    layer: impl Fn(&Swimmer) -> (f32, f32),
+) {
+    // The selected animal gets the best place, then what the sonar found,
+    // what is in the basket and what grew, and then the largest.
+    labels.sort_by_key(|label| {
+        let it = label.swimmer;
+        let is_found = it.echo.is_some();
+        (!label.is_selected, !is_found, !it.is_hooked, it.grown == 0)
+    });
+    let has_selected = labels.first().is_some_and(|it| it.is_selected);
+    let mut taken: Vec<Rect> = Vec::new();
+    for Label {
+        swimmer,
+        is_selected,
+        x,
+        half,
+        sides,
+    } in labels
+    {
+        let name = match swimmer.echo {
+            _ if is_selected => colors.selected(),
+            _ if has_selected => colors.quiet(),
+            Some(echo) if !echo.is_match => colors.quiet(),
+            _ => colors.strong(),
+        };
+        let label = label(swimmer, name, colors);
+        let width = u16::try_from(label.width())
+            .unwrap_or(area.width)
+            .min(area.width);
+        let column = whole(x - f32::from(width) / 2.0).min(area.width - width);
+        // Under the animal, or above it if another name is there. The name
+        // tells the age too, so it goes over the animal before it goes into
+        // another layer.
+        let (top, bottom) = layer(swimmer);
+        let [under, above] = sides;
+        let inside = |row: f32| row.clamp(top, bottom - 1.0);
+        let place = [under, above, inside(under), inside(above)]
+            .into_iter()
+            .filter(|row| (top..bottom).contains(row))
+            .map(|row| Rect::new(area.x + column, area.y + whole(row), width, 1))
+            .find(|place| !taken.iter().any(|other| other.intersects(*place)));
+        if let Some(place) = place {
+            buffer.set_line(place.x, place.y, &label, width);
+            taken.push(place);
+        }
+        if is_selected {
+            // No other name may cover the selected animal.
+            let (left, top) = (whole(x - half), whole(above + 1.2));
+            let size = (whole(half * 2.0), whole(under).saturating_sub(top));
+            taken.push(Rect::new(area.x + left, area.y + top, size.0, size.1));
         }
     }
 }
@@ -521,10 +688,19 @@ fn label(swimmer: &Swimmer, name: Style, colors: Colors) -> Line<'static> {
         let change = format::change(0, swimmer.grown);
         spans.push(Span::styled(format!(" {change} "), colors.growth()));
     }
+    if let Some(inside) = inside(swimmer) {
+        spans.push(Span::styled(format!(" {inside} "), colors.quiet()));
+    }
     if swimmer.is_hooked {
         spans.push(Span::styled(" in the basket ", colors.selected()));
     }
     Line::from(spans)
+}
+
+/// What the sonar heard from the inside of a folder.
+pub(crate) fn inside(swimmer: &Swimmer) -> Option<String> {
+    let inside = swimmer.echo?.inside;
+    (inside > 0).then(|| format!("{inside} found inside"))
 }
 
 /// How many entries are animals. A small window has fewer of them, so they are
@@ -570,6 +746,7 @@ mod tests {
     use ratatui::style::Color;
 
     use super::*;
+    use crate::scan::Large;
 
     const AREA: Rect = Rect::new(0, 1, 120, 40);
     const GB: u64 = 1_000_000_000;
@@ -954,6 +1131,88 @@ mod tests {
         tank.is_past = true;
 
         assert!(!is_blue(colors(&tank)));
+    }
+
+    /// 60 files, and the smallest of them is a film. Then a folder with a film.
+    fn with_films() -> Tank {
+        let mut tank = tank(&[("x.mp4", 9000, 5)]);
+        let file = |index: u64| Entry::example(&format!("file-{index}"), 90_000 - index, 5);
+        tank.add((0..60).map(|index| (file(index), 0)));
+        tank.search(Search::parse(".mp4", Entry::now()));
+        let mut films = Entry::example("films/", GB, 5);
+        films.large = ["/films/", "/films/y.mp4", "/films/z.mp4"]
+            .map(|path| Large::example(path, GB / 2))
+            .into();
+        tank.add([(films, 0)]);
+        tank
+    }
+
+    #[test]
+    fn the_sonar_shows_what_it_found_and_nothing_else() {
+        let mut tank = with_films();
+
+        let found = tank.found().unwrap();
+        assert_eq!((found.count, found.bytes, found.inside), (1, 9000, 2));
+        assert_eq!(tank.rows().collect::<Vec<_>>(), [0, 61]);
+        let rows = picture(&tank, AREA, None, Colors::All);
+        assert!(
+            row_of(&rows, " x.mp4  9.0 kB ").is_some(),
+            "it is not plankton now"
+        );
+        assert!(row_of(&rows, " films/  1.0 GB  2 found inside ").is_some());
+        assert!(row_of(&rows, " file-0 ").is_none());
+        assert_eq!(tank.poses(AREA, None, Entry::now()).len(), ANIMALS);
+        let before = tank.swimmers[61].phase;
+        tank.swim(AREA, None, Entry::now());
+        assert!((tank.swimmers[61].phase - before).abs() > 0.001);
+
+        tank.search(None);
+        assert!(tank.found().is_none());
+        assert_eq!(tank.rows().count(), 62);
+        let rows = picture(&tank, AREA, None, Colors::All);
+        assert!(row_of(&rows, " x.mp4 ").is_none() && row_of(&rows, " file-0 ").is_some());
+    }
+
+    #[test]
+    fn the_sound_of_the_sonar_spreads_in_dark_water() {
+        let mut tank = with_films();
+        let size = (120.0, 40.0);
+        let (near, far) = ((60.0, 3.0), (100.0, 20.0));
+        let loud = |tank: &Tank, (x, y)| tank.sound(x, y, size) > 0.0;
+        let step = |tank: &mut Tank, seconds: u8| {
+            for _ in 0..seconds {
+                tank.time += 0.1;
+            }
+        };
+        step(&mut tank, 2);
+        assert!(loud(&tank, near) && !loud(&tank, far));
+        step(&mut tank, 14);
+        assert!(!loud(&tank, near) && loud(&tank, far));
+        step(&mut tank, 22);
+        assert!(loud(&tank, near), "it starts again");
+
+        let is_dark = |tank: &Tank, selected| {
+            let mut buffer = Buffer::empty(AREA);
+            tank.draw(AREA, &mut buffer, selected, Colors::All, Entry::now());
+            matches!(buffer[(20, 25)].bg, Color::Rgb(_, green, _) if green < 45)
+        };
+        assert!(is_dark(&tank, None) && is_dark(&tank, Some(0)));
+        tank.search(Search::parse("nothing", Entry::now()));
+        assert!(is_dark(&tank, None), "also without an animal in front");
+        tank.search(None);
+        assert!(!is_dark(&tank, None));
+    }
+
+    #[test]
+    fn the_sonar_finds_more_than_there_are_animals() {
+        let mut tank = with_films();
+        tank.search(Search::parse("file", Entry::now()));
+
+        assert_eq!(tank.found().unwrap().count, 60);
+        let animals: Vec<_> = tank.animals(ANIMALS, None).map(|it| it.0).collect();
+        assert_eq!(animals, (1..=ANIMALS).collect::<Vec<_>>());
+        let animals: Vec<_> = tank.animals(9, Some(0)).map(|it| it.0).collect();
+        assert_eq!(animals, [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
     }
 
     #[test]

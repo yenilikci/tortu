@@ -125,11 +125,31 @@ impl Canvas {
 
     /// Gives everything the brown tones of an old photograph.
     pub(crate) fn fade(&mut self) {
-        let glyphs = self.glyphs.iter_mut().flatten().map(|it| &mut it.color);
-        for color in self.pixels.iter_mut().map(|it| &mut it.color).chain(glyphs) {
-            let [red, green, blue] = *color;
+        self.recolor(|_, _, color| {
+            let [red, green, blue] = color;
             let light = red * 0.35 + green * 0.5 + blue * 0.15;
-            *color = mix(*color, [light * 1.12, light * 0.94, light * 0.68], 0.86);
+            mix(color, [light * 1.12, light * 0.94, light * 0.68], 0.86)
+        });
+    }
+
+    /// Gives everything that is on the canvas now another color, which `color`
+    /// makes from the position and the old one.
+    pub(crate) fn recolor(&mut self, color: impl Fn(f32, f32, Rgb) -> Rgb) {
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                let (x, y) = (f32::from(column), f32::from(row));
+                let places = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+                for (index, (right, down)) in
+                    self.pixel_indexes(column, row).into_iter().zip(places)
+                {
+                    let pixel = &mut self.pixels[index];
+                    pixel.color = color(x + right, y + down, pixel.color);
+                }
+                let cell = self.cell(column, row);
+                if let Some(glyph) = &mut self.glyphs[cell] {
+                    glyph.color = color(x + 0.5, y + 0.5, glyph.color);
+                }
+            }
         }
     }
 
@@ -149,9 +169,14 @@ impl Canvas {
 
     /// The four pixels of a cell, in the order of [`QUADRANTS`].
     fn quad(&self, column: u16, row: u16) -> [Pixel; 4] {
+        let indexes = self.pixel_indexes(column, row);
+        indexes.map(|index| self.pixels[index])
+    }
+
+    fn pixel_indexes(&self, column: u16, row: u16) -> [usize; 4] {
         let width = usize::from(self.columns) * 2;
         let first = usize::from(row) * 2 * width + usize::from(column) * 2;
-        [first, first + 1, first + width, first + width + 1].map(|index| self.pixels[index])
+        [first, first + 1, first + width, first + width + 1]
     }
 
     /// Shows the canvas in `area`, which has the size of the canvas.

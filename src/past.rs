@@ -16,7 +16,7 @@ use crate::{
     growth::Comparison,
     history::{self, History, Record},
     report,
-    scan::{Entry, Stamp},
+    scan::{Entry, Large, Stamp},
 };
 
 /// The records of the home folder.
@@ -125,22 +125,34 @@ impl Past {
     pub(crate) fn entries(&self, folder: &Path) -> Vec<(Entry, u64)> {
         let earlier = self.earlier.as_ref();
         let comparison = earlier.map(|(_, record)| Comparison::new(record, &self.record));
-        let mut entries = Vec::new();
+        let mut entries: Vec<(Entry, u64)> = Vec::new();
         for (path, fact) in &self.record.sizes {
-            let parent = path.parent().map(|parent| self.home.join(parent));
-            let (Some(name), true) = (path.file_name(), parent.as_deref() == Some(folder)) else {
-                continue;
-            };
-            let entry = Entry {
-                name: name.into(),
-                is_dir: self.record.is_dir(path),
-                bytes: fact.bytes,
-                modified: fact.modified(),
-                large: Vec::new(),
-                stamp: Stamp::default(),
-            };
-            let grown = comparison.as_ref().map(|it| it.growth(path));
-            entries.push((entry, grown.unwrap_or_default()));
+            let (bytes, modified) = (fact.bytes, fact.modified());
+            let is_dir = self.record.is_dir(path);
+            let full = self.home.join(path);
+            if let (Some(name), true) = (path.file_name(), full.parent() == Some(folder)) {
+                let entry = Entry {
+                    name: name.into(),
+                    is_dir,
+                    bytes,
+                    modified,
+                    large: Vec::new(),
+                    stamp: Stamp::default(),
+                };
+                let grown = comparison.as_ref().map(|it| it.growth(path));
+                entries.push((entry, grown.unwrap_or_default()));
+            }
+            // A folder comes right before everything in it.
+            if let Some((entry, _)) = entries.last_mut()
+                && full.starts_with(folder.join(&entry.name))
+            {
+                entry.large.push(Large {
+                    path: full,
+                    is_dir,
+                    bytes,
+                    modified,
+                });
+            }
         }
         entries
     }
@@ -169,6 +181,26 @@ pub(crate) mod tests {
             fs::write(file, format!("tortu-history 2\n{lines}")).unwrap();
         }
         (Records::new(home.clone(), history), home, root)
+    }
+
+    #[test]
+    fn knows_what_is_inside_of_a_folder() {
+        let lines = "9\t\n8\ta/\n7\ta/b/\n6\ta/b/c\n5\ta.b\n4\td\n";
+        let (records, home, _root) = records(&[(1, lines)]);
+        let past = records.before(report::today()).unwrap().unwrap();
+
+        let entries = past.entries(&home);
+
+        let inside = |index: usize| {
+            let (entry, _): &(Entry, u64) = &entries[index];
+            let large = entry.large.iter();
+            let paths = large.map(|it| it.path.strip_prefix(&home).unwrap().to_str().unwrap());
+            (entry.name.to_str().unwrap(), paths.collect::<Vec<_>>())
+        };
+        assert_eq!(inside(0), ("a", vec!["a", "a/b", "a/b/c"]));
+        assert_eq!(inside(1), ("a.b", vec!["a.b"]));
+        assert_eq!(inside(2), ("d", vec!["d"]));
+        assert_eq!(past.entries(&home.join("a"))[0].0.large.len(), 2);
     }
 
     /// How many days ago the record is.

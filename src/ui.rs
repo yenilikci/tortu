@@ -12,7 +12,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Cleanup},
+    app::{App, Cleanup, Sonar},
     format, review,
     scan::{Entry, LARGE_BYTES},
     tank::{self, Swimmer},
@@ -21,12 +21,13 @@ use crate::{
 
 /// The keys, the most important first, because a narrow window has no room for
 /// the last ones.
-const KEYS: [(&str, &str); 9] = [
+const KEYS: [(&str, &str); 10] = [
     ("Tab", "next"),
     ("Enter", "open"),
     ("Backspace", "up"),
-    ("Space", "basket"),
+    ("Space", "pick"),
     TRASH,
+    FIND,
     ("L", "list"),
     ("Q", "quit"),
     DAY,
@@ -34,18 +35,43 @@ const KEYS: [(&str, &str); 9] = [
 ];
 /// Shown only when something is in the basket.
 const TRASH: (&str, &str) = ("T", "trash");
+const FIND: (&str, &str) = ("/", "find");
 /// To an earlier day and back. `[` and `]` do the same, but many keyboards need
 /// two keys for them.
 const DAY: (&str, &str) = ("← →", "day");
 /// The keys on an earlier day, where nothing can move to the Trash.
-const PAST_KEYS: [(&str, &str); 7] = [
+const PAST_KEYS: [(&str, &str); 8] = [
     ("Tab", "next"),
     ("Enter", "open"),
     ("Backspace", "up"),
+    FIND,
     DAY,
     ("L", "list"),
     ("Q", "quit"),
     ("Esc", "today"),
+];
+/// The keys while the sonar is on.
+const SONAR_KEYS: [(&str, &str); 9] = [
+    ("Tab", "next"),
+    ("Enter", "open"),
+    ("Backspace", "up"),
+    NET,
+    TRASH,
+    ("/", "change"),
+    ("Esc", "end"),
+    ("L", "list"),
+    ("Q", "quit"),
+];
+/// Not on an earlier day.
+const NET: (&str, &str) = ("N", "pick all");
+/// What the user can write, while the sonar waits for it.
+const WORDS: [(&str, &str); 6] = [
+    ("Enter", "done"),
+    ("Esc", "end"),
+    (">500mb", "larger"),
+    (">1y", "older"),
+    ("<7d", "newer"),
+    (".mp4", "name"),
 ];
 
 /// How to read the picture, while no entry is selected.
@@ -93,20 +119,64 @@ fn draw_folder(frame: &mut Frame<'_>, app: &App, now: SystemTime) {
         let buffer = frame.buffer_mut();
         app.tank.draw(main, buffer, app.position(), colors, now);
     }
-    let line = match (&app.message, app.position()) {
-        (Some(message), _) => Line::styled(format!(" {message} "), colors.selected()),
-        (None, Some(index)) => details(&app.tank.swimmers()[index], app, now),
-        (None, None) => legend(app, is_list, info.width),
+    let line = match (&app.message, app.position(), &app.sonar) {
+        (Some(message), ..) => Line::styled(format!(" {message} "), colors.selected()),
+        (None, Some(index), _) => details(&app.tank.swimmers()[index], app, now),
+        (None, None, Some(sonar)) => sonar_line(sonar, app),
+        (None, None, None) => legend(app, is_list, info.width),
     };
     frame.render_widget(line, info);
-    let has_basket = !app.basket.items().is_empty();
-    let keys = if app.past.is_some() {
-        PAST_KEYS.to_vec()
-    } else {
-        let keys = KEYS.into_iter().filter(|key| has_basket || *key != TRASH);
-        keys.collect()
+    let keys = match &app.sonar {
+        Some(sonar) if sonar.is_typing => {
+            let column = u16::try_from(format::columns(&sonar.text)).unwrap_or_default();
+            frame.set_cursor_position((info.x + 3 + column, info.y));
+            WORDS.to_vec()
+        }
+        Some(_) => SONAR_KEYS.to_vec(),
+        None if app.past.is_some() => PAST_KEYS.to_vec(),
+        None => KEYS.to_vec(),
     };
-    frame.render_widget(key_line(keys, colors, help.width), help);
+    let (is_today, has_basket) = (app.past.is_none(), !app.basket.items().is_empty());
+    let keys = keys.into_iter().filter(|key| match *key {
+        TRASH => is_today && has_basket,
+        NET => is_today,
+        _ => true,
+    });
+    frame.render_widget(key_line(keys.collect(), colors, help.width), help);
+}
+
+/// What the user looks for, and what the sonar found.
+fn sonar_line(sonar: &Sonar, app: &App) -> Line<'static> {
+    let colors = app.colors;
+    let style = if sonar.is_typing {
+        colors.selected()
+    } else {
+        colors.strong()
+    };
+    let mut spans = vec![Span::styled(format!(" / {} ", sonar.text), style)];
+    match app.tank.found() {
+        _ if !sonar.is_clear => {
+            spans.push(Span::raw(
+                "  a size is like 500mb, an age like 30d, 6mo or 1y",
+            ));
+        }
+        None => spans.push(Span::raw("  a part of a name, a size or an age")),
+        Some(found) if found.count == 0 && found.inside == 0 => {
+            let least = format::size(LARGE_BYTES);
+            let text = format!("  nothing here, and nothing of {least} or more inside folders");
+            spans.push(Span::raw(text));
+        }
+        Some(found) => {
+            spans.push(Span::raw(format!("  {}", format::items(found.count))));
+            let size = format!("  {}", format::size(found.bytes));
+            spans.push(Span::styled(size, colors.number()));
+            if found.inside > 0 {
+                let text = format!("  and {} inside folders", found.inside);
+                spans.push(Span::raw(text));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 /// The folder on the left, and what the scan found on the right.
@@ -201,12 +271,12 @@ fn pairs(
             [
                 Span::styled(format!(" {one}"), first),
                 Span::raw(between),
-                Span::styled(format!("{other}  "), second),
+                Span::styled(format!("{other} "), second),
             ]
         });
         let line: Line<'_> = spans.collect();
-        // The two spaces at the end need no room.
-        if line.width() <= usize::from(width) + 2 {
+        // The space at the end needs no room.
+        if line.width() <= usize::from(width) + 1 {
             return line;
         }
         words.pop();
@@ -224,6 +294,7 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         }
         _ => String::new(),
     };
+    let inside = tank::inside(swimmer).map(|it| format!("  {it}"));
     let hint = match app.past {
         Some(_) => None,
         None => app.basket.hint(&app.folder.join(&entry.name), entry),
@@ -233,6 +304,7 @@ fn details(swimmer: &Swimmer, app: &App, now: SystemTime) -> Line<'static> {
         Span::styled(format!(" {name} "), colors.selected()),
         Span::styled(format!("  {}", format::size(entry.bytes)), colors.number()),
         Span::styled(growth, colors.growth()),
+        Span::raw(inside.unwrap_or_default()),
         Span::raw(format!("  {percent}% of this folder")),
         Span::styled(format!("  {}", age(entry, now)), colors.strong()),
         Span::raw(format!("  {meaning}")),
@@ -245,18 +317,24 @@ fn age(entry: &Entry, now: SystemTime) -> String {
 
 /// The same entries as text.
 fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &App, now: SystemTime) {
-    let rows = app.tank.swimmers().iter().map(|swimmer| {
+    let position = app.position();
+    let selected = app.tank.rows().position(|row| Some(row) == position);
+    let rows = app.tank.rows().map(|row| {
+        let swimmer = &app.tank.swimmers()[row];
         let mut notes = Vec::new();
         if swimmer.grown > 0 {
             let change = format!(" {}", format::change(0, swimmer.grown));
             notes.push(Span::styled(change, app.colors.growth()));
+        }
+        if let Some(inside) = tank::inside(swimmer) {
+            notes.push(Span::raw(format!("  {inside}")));
         }
         if swimmer.is_hooked {
             notes.push(Span::raw("  in the basket"));
         }
         (&swimmer.entry, format::name(&swimmer.entry), notes)
     });
-    draw_rows(frame, area, rows, app.position(), app.colors, now);
+    draw_rows(frame, area, rows, selected, app.colors, now);
 }
 
 /// Entries with their names and notes, largest first. Shows the page of the
@@ -314,7 +392,8 @@ pub(crate) mod tests {
         growth::Baseline,
         history::Record,
         past, report,
-        scan::{SkipReason, Skipped},
+        scan::{Large, SkipReason, Skipped},
+        search::Search,
     };
 
     /// An aquarium of an empty folder, with entries that are not on the disk.
@@ -384,7 +463,7 @@ pub(crate) mod tests {
         let (mut app, _root) = app(&[("a.txt", 3_000_000, 90), ("target/", 2_000_000, 3)]);
         let rows = picture(&app, 80, 30);
         let keys =
-            " Tab next   Enter open   Backspace up   Space basket   L list   Q quit   ← → day";
+            " Tab next  Enter open  Backspace up  Space pick  / find  L list  Q quit  ← → day";
         assert_eq!(rows[29], keys);
 
         let entry = Entry::example("target/", 2_000_000, 3);
@@ -398,8 +477,8 @@ pub(crate) mod tests {
         assert!(rows[0].ends_with(facts), "{}", rows[0]);
         assert!(rows[28].contains("  can be built again"), "{}", rows[28]);
         let keys =
-            " Tab next   Enter open   Backspace up   Space basket   T trash   L list   Q quit";
-        assert_eq!(rows[29], keys);
+            " Tab next  Enter open  Backspace up  Space pick  T trash  / find  L list  Q quit";
+        assert_eq!(rows[29].trim_end(), keys);
         app.shows_list = true;
         let rows = picture(&app, 80, 30);
         assert!(rows[2].contains(" target/   in the basket"), "{}", rows[2]);
@@ -418,14 +497,14 @@ pub(crate) mod tests {
             .add([(Entry::example("b.zip", 90_000_000, 0), 60_000_000)]);
 
         let rows = picture(&app, 100, 30);
-        let expected = " fat = grew since 2026-12-24   deeper = older";
+        let expected = " fat = grew since 2026-12-24  deeper = older";
         assert!(rows[28].starts_with(expected), "{}", rows[28]);
         app.selected = Some("b.zip".into());
         let rows = picture(&app, 100, 30);
         let expected = " b.zip   90.0 MB  +60.0 MB since 2026-12-24  96% of";
         assert!(rows[28].starts_with(expected), "{}", rows[28]);
         app.selected = None;
-        let rows = picture(&app, 70, 30);
+        let rows = picture(&app, 65, 30);
         assert!(
             rows[28].trim_end().ends_with("longer = larger"),
             "{}",
@@ -456,9 +535,10 @@ pub(crate) mod tests {
         let rows = picture(&app, 100, 30);
         let facts = format!(" {day}, 2 days ago   900.0 MB  1 item ");
         assert!(rows[0].ends_with(&facts), "{}", rows[0]);
-        let words = format!(" fat = grew since {since}   missing = under 10.0 MB   deeper");
+        let words = format!(" fat = grew since {since}  missing = under 10.0 MB  deeper");
         assert!(rows[28].starts_with(&words), "{}", rows[28]);
-        let keys = " Tab next   Enter open   Backspace up   ← → day   L list   Q quit   Esc today";
+        let keys =
+            " Tab next  Enter open  Backspace up  / find  ← → day  L list  Q quit  Esc today";
         assert_eq!(picture(&app, 80, 30)[29].trim_end(), keys);
 
         app.selected = Some("work".into());
@@ -467,6 +547,72 @@ pub(crate) mod tests {
         app.folder.push("gone");
         let rows = picture(&app, 100, 30);
         assert!(rows[0].ends_with("  not in this record "), "{}", rows[0]);
+    }
+
+    #[test]
+    fn shows_what_the_sonar_found() {
+        let (mut app, _root) = app(&[("a.mp4", 3_000_000, 90), ("b.txt", 2_000_000, 3)]);
+        let mut films = Entry::example("films/", 90_000_000, 3);
+        films.large = ["/films/", "/films/c.mp4"]
+            .map(|path| Large::example(path, 90_000_000))
+            .into();
+        app.tank.add([(films, 0)]);
+        let mut look = |text: &str, is_typing| {
+            let search = Search::parse(text, Entry::now());
+            app.sonar = Some(Sonar {
+                text: text.into(),
+                is_typing,
+                is_clear: search.is_some(),
+            });
+            app.tank.search(search.filter(|it| !it.is_empty()));
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &app, Entry::now()))
+                .unwrap();
+            let (line, keys) = (
+                picture(&app, 100, 30)[28].clone(),
+                picture(&app, 100, 30)[29].clone(),
+            );
+            let cursor = terminal.get_cursor_position().unwrap();
+            (line.trim_end().to_owned(), keys, (cursor.x, cursor.y))
+        };
+
+        let (line, keys, cursor) = look("", true);
+        assert_eq!(line, " /    a part of a name, a size or an age");
+        assert!(keys.starts_with(" Enter done  Esc end  >500mb larger"));
+        assert_eq!(cursor, (3, 28));
+        let (line, _, cursor) = look(".mp4", true);
+        assert_eq!(line, " / .mp4   1 item  3.0 MB  and 1 inside folders");
+        assert_eq!(cursor, (7, 28));
+        assert_eq!(look("b", false).0, " / b   1 item  2.0 MB");
+        let (line, keys, _) = look("zz", false);
+        assert_eq!(
+            line,
+            " / zz   nothing here, and nothing of 10.0 MB or more inside folders"
+        );
+        assert!(keys.contains("  N pick all  / change  Esc end"), "{keys}");
+        assert_eq!(
+            look(">5", true).0,
+            " / >5   a size is like 500mb, an age like 30d, 6mo or 1y"
+        );
+
+        look(".mp4", false);
+        app.shows_list = true;
+        app.selected = Some("a.mp4".into());
+        let rows = picture(&app, 100, 30);
+        assert!(
+            rows[1].trim_end().ends_with(" films/   1 found inside"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[2].starts_with(">  3.0 MB"), "{}", rows[2]);
+        assert_eq!(rows[3].trim(), "", "b.txt does not fit");
+        app.selected = Some("films".into());
+        let facts = &picture(&app, 100, 30)[28];
+        assert!(
+            facts.starts_with(" films/   90.0 MB  1 found inside  94%"),
+            "{facts}"
+        );
     }
 
     #[test]

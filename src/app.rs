@@ -28,13 +28,19 @@ use crate::{
     past::{Past, Records},
     report,
     scan::{self, Entry, Scan, Skipped},
-    tank::{self, Tank},
+    search::Search,
+    tank::{self, Swimmer, Tank},
     theme::Colors,
     ui,
 };
 
 /// Time between two steps of the animals.
 const TICK: Duration = Duration::from_millis(60);
+/// How many entries the net can take at once. The user has to look at all of
+/// them before they move.
+const NET: usize = 200;
+/// The longest text to look for.
+const TEXT: usize = 48;
 /// Shown when the user wants to see the past of another folder.
 const ONLY_HOME: &str = "The records are only about your home folder.";
 
@@ -72,11 +78,23 @@ pub(crate) struct App {
     /// A name and not a position, because the scan keeps adding entries.
     pub(crate) selected: Option<OsString>,
     pub(crate) shows_list: bool,
+    /// The search, while there is one. It goes with the user to other folders.
+    pub(crate) sonar: Option<Sonar>,
     pub(crate) message: Option<String>,
     pub(crate) basket: Basket,
     /// The clean-up covers the aquarium while there is one.
     pub(crate) cleanup: Option<Cleanup>,
     is_done: bool,
+}
+
+/// What the user looks for.
+#[derive(Debug, Default)]
+pub(crate) struct Sonar {
+    pub(crate) text: String,
+    /// The keys go into the text.
+    pub(crate) is_typing: bool,
+    /// Every word is understood. Until then, the last search goes on.
+    pub(crate) is_clear: bool,
 }
 
 /// The clean-up of what is in the basket.
@@ -111,6 +129,7 @@ impl App {
             skipped: Vec::new(),
             selected: None,
             shows_list: false,
+            sonar: None,
             message: None,
             basket: Basket::find(),
             cleanup: None,
@@ -180,17 +199,19 @@ impl App {
 
     /// Shows which animals are in the basket.
     fn mark(&mut self) {
-        let (basket, folder) = (&self.basket, &self.folder);
-        let is_empty = basket.items().is_empty();
+        let is_inside = self.basket.holds(&self.folder);
+        let names = self.basket.names_in(&self.folder);
         self.tank
-            .hook(|entry| !is_empty && basket.holds(&folder.join(&entry.name)));
+            .hook(|entry| is_inside || names.contains(entry.name.as_os_str()));
     }
 
     fn press(&mut self, key: KeyEvent) {
         self.message = None;
+        let has_control = key.modifiers.contains(KeyModifiers::CONTROL);
         match (key.code, &self.cleanup) {
-            (KeyCode::Char('c'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.is_done = true;
+            (KeyCode::Char('c'), _) if has_control => self.is_done = true,
+            (code, _) if self.sonar.as_ref().is_some_and(|it| it.is_typing) => {
+                self.type_in(code, has_control);
             }
             (KeyCode::Char('q' | 'Q'), _) => self.is_done = true,
             (code, None) => self.press_in_tank(code),
@@ -208,20 +229,28 @@ impl App {
     fn press_in_tank(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('l' | 'L') => self.shows_list = !self.shows_list,
-            KeyCode::Esc if self.selected.is_none() && self.past.is_some() => {
-                self.refresh(None);
+            KeyCode::Char('/') => {
+                self.selected = None;
+                self.sonar.get_or_insert_default().is_typing = true;
+                self.listen();
             }
-            KeyCode::Esc => self.selected = None,
+            KeyCode::Esc if self.selected.is_some() => self.selected = None,
+            KeyCode::Esc if self.sonar.is_some() => {
+                self.sonar = None;
+                self.listen();
+            }
+            KeyCode::Esc if self.past.is_some() => self.refresh(None),
             KeyCode::Char('[') | KeyCode::Left => self.travel(true),
             KeyCode::Char(']') | KeyCode::Right => self.travel(false),
             KeyCode::Tab | KeyCode::Down => self.select(true),
             KeyCode::BackTab | KeyCode::Up => self.select(false),
             KeyCode::Enter => self.enter(),
             KeyCode::Backspace => self.leave(),
-            KeyCode::Char(' ' | 't' | 'T') if self.past.is_some() => {
+            KeyCode::Char(' ' | 'n' | 'N' | 't' | 'T') if self.past.is_some() => {
                 self.message = Some("The basket is only for today. Esc goes there.".into());
             }
             KeyCode::Char(' ') => self.pick(),
+            KeyCode::Char('n' | 'N') => self.cast_net(),
             KeyCode::Char('t' | 'T') => {
                 if self.basket.items().is_empty() {
                     let hint = "The basket is empty. Tab selects, and Space puts it in.";
@@ -232,6 +261,73 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Handles a key while the user writes what to look for.
+    fn type_in(&mut self, code: KeyCode, has_control: bool) {
+        let sonar = self.sonar.get_or_insert_default();
+        match code {
+            KeyCode::Char(letter) if !has_control && sonar.text.len() < TEXT => {
+                sonar.text.push(letter);
+            }
+            KeyCode::Backspace if !sonar.text.is_empty() => {
+                sonar.text.pop();
+            }
+            KeyCode::Esc | KeyCode::Backspace => self.sonar = None,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Down if sonar.is_clear => {
+                sonar.is_typing = false;
+                if sonar.text.trim().is_empty() {
+                    self.sonar = None;
+                }
+                if code != KeyCode::Enter {
+                    self.select(true);
+                }
+            }
+            _ => {}
+        }
+        self.listen();
+    }
+
+    /// Gives the text of the user to the sonar.
+    fn listen(&mut self) {
+        let now = self.now();
+        let text = self.sonar.as_ref().map_or("", |it| &it.text);
+        let search = Search::parse(text, now);
+        if let Some(sonar) = &mut self.sonar {
+            sonar.is_clear = search.is_some();
+        }
+        if let Some(search) = search {
+            self.tank.search(Some(search).filter(|it| !it.is_empty()));
+        }
+    }
+
+    /// Puts what the sonar found in this folder into the basket. What fits only
+    /// inside of a folder stays, because the user does not see it here.
+    fn cast_net(&mut self) {
+        let (mut count, mut bytes, mut stayed) = (0, 0, Vec::new());
+        let fits = |it: &&Swimmer| !it.is_hooked && it.echo.is_some_and(|echo| echo.is_match);
+        for Swimmer { entry, .. } in self.tank.swimmers().iter().filter(fits).take(NET) {
+            match self.basket.toggle(&self.folder, entry) {
+                Ok(()) => (count, bytes) = (count + 1, bytes + entry.bytes),
+                Err(refusal) => stayed.push(refusal),
+            }
+        }
+        self.mark();
+        self.message = Some(match stayed.first() {
+            Some(refusal) => format!(
+                "The net caught {}. {} stayed, the largest because {refusal}",
+                format::items(count),
+                format::items(stayed.len())
+            ),
+            None if count == 0 => {
+                "The net is empty. It takes what the sonar finds in this folder: press /".into()
+            }
+            None => format!(
+                "The net caught {}, {}. T shows the basket.",
+                format::items(count),
+                format::size(bytes)
+            ),
+        });
     }
 
     /// Handles a key while the question is on the screen. Only `Y` moves the
@@ -338,20 +434,19 @@ impl App {
     }
 
     /// Selects the next smaller entry, or the next larger one, in a circle.
-    /// The aquarium offers only what it shows as an animal.
+    /// The aquarium offers only what it shows as an animal, and the sonar only
+    /// what it found.
     fn select(&mut self, smaller: bool) {
         let limit = if self.shows_list {
             usize::MAX
         } else {
             tank::ANIMALS
         };
-        let count = self.tank.entries().len().min(limit);
-        let next = step(self.position(), count, smaller);
-        self.selected = self
-            .tank
-            .entries()
-            .nth(next)
-            .map(|entry| entry.name.clone());
+        let rows: Vec<_> = self.tank.rows().take(limit).collect();
+        let position = self.position();
+        let row = rows.iter().position(|row| Some(*row) == position);
+        let next = rows.get(step(row, rows.len(), smaller));
+        self.selected = next.map(|row| self.tank.swimmers()[*row].entry.name.clone());
     }
 
     fn enter(&mut self) {
@@ -388,6 +483,7 @@ impl App {
         self.skipped = Vec::new();
         self.folder = folder.into();
         self.selected = selected;
+        self.listen();
     }
 
     /// Scans another folder, or shows a message if it cannot be read.
@@ -400,8 +496,10 @@ impl App {
                 self.records = before.records;
                 self.selected = selected;
                 self.shows_list = before.shows_list;
+                self.sonar = before.sonar;
                 self.basket = before.basket;
                 self.cleanup = before.cleanup;
+                self.listen();
             }
             Err(error) => {
                 let name = format::printable(folder.as_os_str());
@@ -620,6 +718,126 @@ mod tests {
         }
         press(&mut app, &[KeyCode::Esc, KeyCode::Up]);
         assert_eq!(selected(&app), Some("small"));
+    }
+
+    /// Presses a key for every letter.
+    fn write(app: &mut App, text: &str) {
+        let keys: Vec<_> = text.chars().map(KeyCode::Char).collect();
+        press(app, &keys);
+    }
+
+    /// The text of the sonar, and whether the keys go into it.
+    fn sonar(app: &App) -> Option<(&str, bool)> {
+        let sonar = app.sonar.as_ref()?;
+        Some((&sonar.text, sonar.is_typing))
+    }
+
+    #[test]
+    fn the_keys_are_letters_while_the_user_writes() {
+        let (mut app, _root) = sample();
+        press(&mut app, &[KeyCode::Tab]);
+
+        write(&mut app, "/qlt n");
+        assert_eq!(sonar(&app), Some(("qlt n", true)));
+        assert!(!app.is_done && !app.shows_list && app.selected.is_none());
+        app.press(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        press(
+            &mut app,
+            &[KeyCode::Backspace, KeyCode::Backspace, KeyCode::Left],
+        );
+        assert_eq!(sonar(&app), Some(("qlt", true)));
+        write(&mut app, &"x".repeat(99));
+        assert_eq!(app.sonar.as_ref().unwrap().text.len(), TEXT);
+        app.press(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.is_done);
+
+        for last in [KeyCode::Esc, KeyCode::Backspace, KeyCode::Enter] {
+            app.sonar = None;
+            press(&mut app, &[KeyCode::Char('/'), last]);
+            assert_eq!(sonar(&app), None, "{last:?}");
+        }
+    }
+
+    #[test]
+    fn finds_entries_and_selects_only_them() {
+        let (mut app, _root) = sample();
+        let rows = |app: &App| app.tank.rows().collect::<Vec<_>>();
+
+        write(&mut app, "/small");
+        assert_eq!(rows(&app), [1]);
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(sonar(&app), Some(("small", false)));
+        for _ in 0..2 {
+            assert_eq!(selected(&app), Some("small"));
+            press(&mut app, &[KeyCode::Tab]);
+        }
+
+        write(&mut app, "/ >5");
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(sonar(&app), Some(("small >5", true)), "it is not clear");
+        assert_eq!(rows(&app), [1], "the last search goes on");
+        write(&mut app, "kb");
+        assert_eq!(rows(&app), [0; 0]);
+        press(&mut app, &[KeyCode::Enter, KeyCode::Tab]);
+        assert_eq!(selected(&app), None);
+
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!((sonar(&app), rows(&app)), (None, vec![0, 1]));
+    }
+
+    #[test]
+    fn the_sonar_goes_with_the_user() {
+        let lines = "90000000\t\n50000000\tgone/\n40000000\tgone/film.mov\n";
+        let (mut app, _, _root) = with_records(&[(2, lines)]);
+        write(&mut app, "/film");
+        press(&mut app, &[KeyCode::Enter]);
+        let heard = |app: &App| {
+            let found = app.tank.found()?;
+            Some((found.count, found.inside))
+        };
+        assert_eq!(heard(&app), Some((0, 0)));
+
+        press(&mut app, &[KeyCode::Left]);
+        assert_eq!(heard(&app), Some((0, 1)));
+        press(&mut app, &[KeyCode::Tab, KeyCode::Enter]);
+        assert_eq!(heard(&app), Some((1, 0)));
+        write(&mut app, "n");
+        assert!(message(&app).starts_with("The basket is only for today."));
+
+        press(&mut app, &[KeyCode::Right]);
+        wait(&mut app);
+        assert!(app.past.is_none());
+        assert_eq!(heard(&app), Some((0, 0)));
+        press(&mut app, &[KeyCode::Left, KeyCode::Esc]);
+        assert!(app.past.is_some() && heard(&app).is_none(), "it ends first");
+    }
+
+    #[test]
+    fn the_net_takes_what_the_sonar_found() {
+        let (mut app, _root) = sample();
+        write(&mut app, "n");
+        assert!(message(&app).starts_with("The net is empty."));
+
+        write(&mut app, "/a");
+        press(&mut app, &[KeyCode::Enter]);
+        write(&mut app, "n");
+        assert!(
+            message(&app).starts_with("The net caught 2 items, 5"),
+            "{}",
+            message(&app)
+        );
+        assert_eq!(app.basket.items().len(), 2);
+        assert!(app.tank.swimmers().iter().all(|it| it.is_hooked));
+        write(&mut app, "n");
+        assert!(message(&app).starts_with("The net is empty."));
+        assert_eq!(app.basket.items().len(), 2, "it takes nothing out");
+
+        app.folder = "/".into();
+        app.mark();
+        write(&mut app, "n");
+        let expected =
+            "The net caught 0 items. 2 items stayed, the largest because it is at the top";
+        assert!(message(&app).starts_with(expected), "{}", message(&app));
     }
 
     #[test]

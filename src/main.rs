@@ -24,6 +24,7 @@ mod report;
 mod review;
 mod scan;
 mod scene;
+mod search;
 mod tank;
 mod theme;
 mod trash;

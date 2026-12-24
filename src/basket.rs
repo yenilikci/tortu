@@ -6,7 +6,10 @@
 
 use std::{
     cmp::Reverse,
-    env, io,
+    collections::HashSet,
+    env,
+    ffi::OsStr,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -116,6 +119,13 @@ impl Basket {
     /// Whether `path` moves with the basket.
     pub(crate) fn holds(&self, path: &Path) -> bool {
         self.around(path).is_some()
+    }
+
+    /// The names of the items that are directly in `folder`.
+    pub(crate) fn names_in(&self, folder: &Path) -> HashSet<&OsStr> {
+        let items = self.items.iter().map(|item| item.path.as_path());
+        let items = items.filter(|path| path.parent() == Some(folder));
+        items.filter_map(Path::file_name).collect()
     }
 
     /// Puts an entry of `folder` into the basket, or takes it out again.

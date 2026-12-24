@@ -39,16 +39,35 @@ The aquarium is a chart of the folder:
 | `Backspace` | Go to the folder above |
 | `Space` | Put the selected entry into the basket, or take it out |
 | `T` | Look at the basket, and move it to the Trash |
+| `/` | [Find](#find-things) entries by name, size and age |
+| `N` | Put everything that the search found in this folder into the basket |
 | Left and right arrows, or `[` and `]` | Go to an [earlier day](#earlier-days) and back |
-| `Esc` | Select nothing, and then go back to today |
+| `Esc` | Select nothing, then end the search, and then go back to today |
 | `L` | Switch between the aquarium and a list without motion |
 | `Q` | Quit |
 
 The aquarium looks best in a terminal with 24-bit colors. It also works with 256 colors, and without colors if `NO_COLOR` is set. In a window smaller than 50 by 17 characters, you see the list.
 
+### Find things
+
+![The same aquarium in dark water, with a green ring of sound. One fish is bright, and three turtles have something inside that fits](docs/sonar.png)
+
+Press `/` and write what you look for. The sonar shows it while you write: what fits is bright, and the rest is dark. An entry has to fit every word:
+
+| Word | What it finds |
+| --- | --- |
+| `.mp4` or `holiday` | A part of the name. Capitals and marks on letters do not matter, so `ozet` finds `Özet.pdf` |
+| `>500mb` or `<1.5gb` | A size, in `b`, `kb`, `mb`, `gb` or `tb` |
+| `>1y` or `<7d` | The time since the last change, in `d`, `w`, `mo` or `y` |
+| `/` | Folders, because their names end with it |
+
+The sonar also hears what is inside folders, if it takes 10 MB or more. Such a folder is half as bright and says how much is in it. Open it, and the search goes with you.
+
+`Enter` ends the writing. After that, `Tab` selects only what was found, `L` lists only that, and `N` puts it into the basket, up to 200 entries at once. What is inside folders stays out of the basket until you open them. Nothing moves before you say yes.
+
 ### Clean up
 
-1. Select an entry and press `Space`. It is in the basket now and hangs on a fishing line. The basket stays with you when you go to other folders.
+1. Select an entry and press `Space`, or [find](#find-things) several and press `N`. They are in the basket now and hang on fishing lines. The basket stays with you when you go to other folders.
 2. Press `T`. You see everything in the basket with its path, size and age. `Space` takes something out again.
 3. Press `Y` to move all of it to the Trash. No other key does that, and `Esc` goes back.
 

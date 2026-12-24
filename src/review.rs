@@ -140,7 +140,7 @@ mod tests {
         let expected = format!(" {folder}/target/   can be built again");
         assert!(rows[2].contains(&expected), "{}", rows[2]);
         assert!(rows[8].contains("Nothing is deleted"), "{}", rows[8]);
-        assert!(rows[9].starts_with(" Y move to the Trash   Esc back"));
+        assert!(rows[9].starts_with(" Y move to the Trash  Esc back"));
     }
 
     #[test]
@@ -181,7 +181,7 @@ mod tests {
             "",
             "",
             "",
-            " Enter back   Q quit",
+            " Enter back  Q quit",
         ];
         assert_eq!(text.collect::<Vec<_>>(), expected);
     }

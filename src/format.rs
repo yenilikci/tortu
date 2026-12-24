@@ -97,8 +97,13 @@ pub(crate) fn folder(path: &Path, home: Option<&Path>) -> String {
 
 /// The name of an entry, with a slash after a folder.
 pub(crate) fn name(entry: &Entry) -> String {
-    let slash = if entry.is_dir { "/" } else { "" };
-    format!("{}{slash}", printable(&entry.name))
+    title(&entry.name, entry.is_dir)
+}
+
+/// The same for something that is not an entry.
+pub(crate) fn title(name: &OsStr, is_dir: bool) -> String {
+    let slash = if is_dir { "/" } else { "" };
+    format!("{}{slash}", printable(name))
 }
 
 /// Makes a file name or path safe to print. Anyone can put escape sequences in
