@@ -24,8 +24,8 @@ use crate::{
     theme::Colors,
 };
 
-/// How many of the largest entries are animals. The rest is plankton, which
-/// turns into an animal while it is selected.
+/// How many of the largest entries are animals in a large window. The rest is
+/// plankton, which turns into an animal while it is selected.
 pub(crate) const ANIMALS: usize = 40;
 /// How many of the animals that grew most have a name, also if they are small.
 const GROWN: usize = 5;
@@ -255,7 +255,7 @@ impl Tank {
     /// Finds the place and the size of every animal in a window.
     fn poses(&self, area: Rect, selected: Option<usize>, now: SystemTime) -> Vec<Pose> {
         let (columns, rows) = (f32::from(area.width), f32::from(area.height));
-        let count = ANIMALS;
+        let count = count(area);
         let (floor, lines) = (scene::floor(rows), self.lines(count, rows, now));
         // The more animals there are, the smaller all of them become.
         let animals = self.animals(count, None);
@@ -293,7 +293,7 @@ impl Tank {
     pub(crate) fn swim(&mut self, area: Rect, selected: Option<usize>, now: SystemTime) {
         self.time += STEP;
         // Nobody makes room for plankton, also while it is selected.
-        let count = ANIMALS;
+        let count = count(area);
         let poses = self.poses(area, selected.filter(|it| *it < count), now);
         let animals = self.animals(count, None);
         let species: Vec<_> = animals.map(|(_, it)| it.species(now)).collect();
@@ -345,7 +345,7 @@ impl Tank {
         let poses = self.poses(area, selected, now);
         let mut scenery = self.scenery.borrow_mut();
         let mut canvas = scenery.paint(area.width, area.height, self.time, colors);
-        let count = ANIMALS;
+        let count = count(area);
         let lines = self.lines(count, canvas.rows(), now);
         for column in (0..area.width).step_by(3) {
             for line in &lines[1..4] {
@@ -483,6 +483,13 @@ fn label(swimmer: &Swimmer, name: Style, colors: Colors) -> Line<'static> {
         spans.push(Span::styled(" in the basket ", colors.selected()));
     }
     Line::from(spans)
+}
+
+/// How many entries are animals. A small window has fewer of them, so they are
+/// large enough to look like animals.
+fn count(area: Rect) -> usize {
+    let cells = usize::from(area.width) * usize::from(area.height);
+    (cells / 120).clamp(8, ANIMALS)
 }
 
 /// Whether the aquarium fits.
@@ -770,6 +777,21 @@ mod tests {
             assert_eq!(animal.len(), ANIMALS + 1);
             assert_eq!(animal[..ANIMALS], others, "the others stay in place");
         }
+    }
+
+    #[test]
+    fn a_small_window_has_fewer_and_larger_animals() {
+        let names: Vec<_> = (0..60).map(|index| format!("{index}.zip")).collect();
+        let entries: Vec<_> = names.iter().map(|it| (it.as_str(), GB, 5)).collect();
+        let tank = tank(&entries);
+        let small = Rect::new(0, 0, 80, 21);
+
+        let poses = tank.poses(small, None, Entry::now());
+
+        assert_eq!(poses.len(), 14);
+        assert!(poses.iter().all(|it| it.length > 8.0));
+        assert_eq!(tank.poses(AREA, None, Entry::now()).len(), ANIMALS);
+        assert_eq!(tank.poses(small, Some(20), Entry::now()).len(), 15);
     }
 
     #[test]
