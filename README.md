@@ -6,17 +6,16 @@ Shows what is filling your disk as a terminal aquarium and helps you clean it up
 
 tortu never deletes a file. The clean-up only moves what you picked to the Trash, and only after you say yes.
 
-> **Early development.** Everything described here works, but there is no release yet.
+> **Early development.** Everything described here works, but details can still change.
 
 ## Install
 
-Works on macOS. The code supports Linux too, but nobody has tried it there yet.
+Works on macOS and Linux. On Linux, it has only been tried in a Debian container so far.
 
-There is no release yet, so build it from source with [rustup](https://rustup.rs):
+You need Rust ([rustup](https://rustup.rs) installs it):
 
 ```sh
-git clone https://github.com/yenilikci/tortu
-cargo install --locked --path tortu
+cargo install --locked tortu
 ```
 
 ## Usage
@@ -97,7 +96,7 @@ Some things stay where they are, and tortu tells you why:
 
 If a `target` folder is next to a `Cargo.toml`, or a `node_modules` folder next to a `package.json`, tortu says that it can be made again.
 
-On macOS, the clean-up needs version 15 or newer. On Linux, it is made for files on the same disk as the Trash of your home folder. Nobody has tried that yet, so test it with a file that you do not need.
+On macOS, the clean-up needs version 15 or newer. On Linux, it is made for files on the same disk as the Trash of your home folder. Test it there first with a file that you do not need.
 
 ### Earlier days
 

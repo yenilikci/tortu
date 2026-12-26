@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 
 - `tortu [folder]` shows a folder as an aquarium. Depth is age, length is size, and each kind of file is another animal. The keys select an entry, open folders and switch to a list. What grew since the last record is fatter and shows by how much.
