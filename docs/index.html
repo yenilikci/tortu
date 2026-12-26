@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tortu: your disk as an aquarium in the terminal</title>
+  <meta name="description" content="tortu shows what fills your disk as a terminal aquarium and helps you clean it up safely. It never deletes a file.">
+  <meta name="theme-color" content="#061022">
+  <link rel="canonical" href="https://yenilikci.github.io/tortu/">
+  <meta property="og:title" content="tortu: your disk as an aquarium in the terminal">
+  <meta property="og:description" content="Long animals are large files. Deep ones are old. Nothing leaves without your yes.">
+  <meta property="og:image" content="https://yenilikci.github.io/tortu/aquarium.png">
+  <meta property="og:url" content="https://yenilikci.github.io/tortu/">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="page.js"></script>
+</head>
+<body>
+  <canvas id="sea" aria-hidden="true"></canvas>
+  <div id="names" aria-hidden="true"></div>
+
+  <header class="bar">
+    <a class="brand" href="#top">tortu</a>
+    <nav aria-label="Project">
+      <a href="https://github.com/yenilikci/tortu">GitHub</a>
+      <a href="https://crates.io/crates/tortu">crates.io</a>
+      <a href="#install">Install</a>
+    </nav>
+    <button id="pause" type="button" hidden>Pause</button>
+  </header>
+
+  <main id="top">
+    <section class="hero" data-zone>
+      <p class="depth"><span>today</span></p>
+      <h1><span>There is a whale</span> <span>on your disk</span></h1>
+      <div class="panel lead">
+        <p>tortu shows a folder as an aquarium in your terminal. Long animals are large files, and deep ones are old. Pick what you no longer need, and it goes to the Trash.</p>
+        <div class="command"><code>cargo install --locked tortu</code><button type="button" data-copy="cargo install --locked tortu">Copy</button></div>
+      </div>
+    </section>
+
+    <section class="lab" data-zone>
+      <p class="depth"><span>&lt; 30 days</span></p>
+      <h2>Make a fish</h2>
+      <div class="lab-grid">
+        <form class="panel controls" id="lab">
+          <fieldset>
+            <legend>What it is</legend>
+            <div class="kinds">
+              <label><input type="radio" name="kind" value="tang" checked><span>Film</span></label>
+              <label><input type="radio" name="kind" value="angelfish"><span>Picture</span></label>
+              <label><input type="radio" name="kind" value="clownfish"><span>Document</span></label>
+              <label><input type="radio" name="kind" value="tetra"><span>Code</span></label>
+              <label><input type="radio" name="kind" value="pufferfish"><span>Archive</span></label>
+              <label><input type="radio" name="kind" value="goldfish"><span>Other file</span></label>
+              <label><input type="radio" name="kind" value="turtle"><span>Folder</span></label>
+            </div>
+          </fieldset>
+          <label class="slider" for="size">How large it is <output id="size-text" for="size">840 MB</output></label>
+          <input id="size" name="size" type="range" min="0" max="1000" value="680">
+          <label class="slider" for="age">Last change <output id="age-text" for="age">today</output></label>
+          <input id="age" name="age" type="range" min="0" max="1000" value="120">
+          <p class="hint">Past 1 GB it turns into a shark. After a year without a change, only bones are left.</p>
+        </form>
+        <figure class="window">
+          <div class="window-top"><span>~/Downloads</span><span id="lab-size" class="gold">840 MB</span></div>
+          <div class="tank"><canvas id="tank" role="img" aria-label="The animal for the file you chose"></canvas>
+            <ol class="ages" aria-hidden="true"><li>today</li><li>&lt; 30 days</li><li>&lt; 1 year</li><li>&gt; 1 year</li></ol>
+            <p id="lab-name" class="name" aria-hidden="true"></p>
+          </div>
+          <figcaption id="lab-meaning" aria-live="polite">tang: film or music</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="murky" data-zone>
+      <p class="depth"><span>&lt; 1 year</span></p>
+      <h2>A full disk is murky water</h2>
+      <div class="panel narrow">
+        <p>From 75% on, the water gets murkier and the animals get slower. Empty the Trash, and it clears.</p>
+        <label class="slider" for="full">How full the disk is <output id="full-text" for="full">62%</output></label>
+        <input id="full" type="range" min="40" max="100" value="62">
+        <p class="hint">Move it. The water on this page changes too.</p>
+      </div>
+      <div class="pair">
+        <figure>
+          <img src="sonar.png" width="1188" height="720" loading="lazy" alt="The aquarium in dark water with a green ring of sound. A shark and a blue fish are bright, and three turtles have something inside that fits">
+          <figcaption class="panel"><strong>Find it by sound.</strong> Press <kbd>/</kbd> and write <code>&gt;500mb &gt;1y .mp4</code>. What fits stays bright, also inside folders.</figcaption>
+        </figure>
+        <figure>
+          <img src="past.png" width="1188" height="720" loading="lazy" alt="The same aquarium nine days earlier, in the brown colors of an old photograph. Some animals are smaller">
+          <figcaption class="panel"><strong>See what grew.</strong> <code>tortu record</code> saves one record a day. The left arrow then shows your home folder on an earlier day.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="clean" data-zone>
+      <p class="depth"><span>&gt; 1 year</span></p>
+      <h2>Nothing leaves without your yes</h2>
+      <div class="clean-grid">
+        <ol class="panel steps">
+          <li><kbd>Space</kbd><span>puts the selected animal into the basket.</span></li>
+          <li><kbd>T</kbd><span>shows the basket, with the path, size and age of everything in it.</span></li>
+          <li><kbd>Y</kbd><span>moves it to the Trash. No other key does that.</span></li>
+        </ol>
+        <img src="clean-up.png" width="900" height="324" loading="lazy" alt="The question before the clean-up: 11 files and folders with their sizes, ages and paths, 14.1 GB together">
+      </div>
+      <div class="panel narrow">
+        <p>tortu never deletes a file. You can take everything back until you empty the Trash. What changed after the scan, what tortu cannot read completely, and what another program needs stays where it is.</p>
+      </div>
+    </section>
+
+    <section class="seabed" id="install" data-zone>
+      <h2>Take a look at your own</h2>
+      <div class="panel narrow">
+        <p>You need Rust, which <a href="https://rustup.rs">rustup</a> installs.</p>
+        <div class="command"><code>cargo install --locked tortu</code><button type="button" data-copy="cargo install --locked tortu">Copy</button></div>
+        <div class="command"><code>tortu ~/Downloads</code><button type="button" data-copy="tortu ~/Downloads">Copy</button></div>
+        <p>Works on macOS and Linux. On Linux, it has only been tried in a Debian container so far. It is early: everything here works, but details can still change.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="bar">
+    <span>All files on this page are made up.</span>
+    <nav aria-label="More">
+      <a href="https://github.com/yenilikci/tortu#readme">All keys and commands</a>
+      <a href="https://github.com/yenilikci/tortu/blob/main/CHANGELOG.md">Changes</a>
+      <a href="https://github.com/yenilikci/tortu/security/advisories/new">Report a vulnerability</a>
+    </nav>
+    <span>MIT or Apache-2.0</span>
+  </footer>
+</body>
+</html>
