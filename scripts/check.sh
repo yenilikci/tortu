@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Every check a change must pass. There is no CI, so run this before each
-# commit. Run `cargo fmt --all` first to fix formatting.
+# Every check a change must pass. GitHub only runs the linter and the tests, so
+# run this before each commit. Run `cargo fmt --all` first to fix formatting.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

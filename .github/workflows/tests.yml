@@ -1,0 +1,40 @@
+# Runs the linter and the tests on each system that tortu is for.
+# scripts/check.sh has the other checks.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustc -Vv
+      - run: cargo clippy --all-targets --all-features --locked
+      - run: cargo test --all-features --locked
+      - name: Install it as a user would
+        run: |
+          cargo install --locked --path . --root "$RUNNER_TEMP/tortu"
+          "$RUNNER_TEMP/tortu/bin/tortu" --version
