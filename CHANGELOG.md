@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - A file that `N` put into the basket as a copy stays where it is if its last copy changed or is gone since they were compared. Before, the only file with that content could move to the Trash.
+- A file in the Trash, or the same file at a second place, no longer counts as a copy. Before, looking for copies a second time could move the last one to the Trash too.
 
 ## [0.1.0] - 2026-12-26
 

@@ -42,6 +42,14 @@ impl Trash {
         }
     }
 
+    /// Whether `path` is in the Trash, or in one that another disk or user has.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        let is_trash =
+            |name: &[u8]| matches!(name, b".Trash" | b".Trashes") || name.starts_with(b".Trash-");
+        let mut names = path.iter().map(OsStrExt::as_bytes);
+        path.starts_with(&self.folder) || names.any(is_trash)
+    }
+
     /// Moves `path`, which is a full path, to the Trash. A symbolic link moves
     /// itself, and not what it leads to.
     ///

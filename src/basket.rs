@@ -190,6 +190,11 @@ impl Basket {
         self.items.remove(index);
     }
 
+    /// Whether a file is in the Trash, where it is no copy that anybody keeps.
+    pub(crate) fn is_in_trash(&self, path: &Path) -> bool {
+        self.trash.has(path)
+    }
+
     /// Everything that keeps an entry out of the basket.
     fn check(&self, path: &Path, entry: &Entry) -> Result<(), Refusal> {
         if path.parent() == Some(Path::new("/")) {
@@ -369,6 +374,11 @@ mod tests {
             let error = toggle(&mut basket, &home.join(path)).unwrap_err();
             assert_eq!(error, "it belongs to the Trash");
         }
+        assert!(basket.is_in_trash(&home.join(".local/share/Trash/files/a")));
+        for path in ["/mnt/.Trash-1000/files/a", "/Volumes/usb/.Trashes/501/a"] {
+            assert!(basket.is_in_trash(Path::new(path)));
+        }
+        assert!(!basket.is_in_trash(&home.join("Trash/a")));
     }
 
     #[test]

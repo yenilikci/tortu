@@ -45,7 +45,7 @@ pub(crate) struct Entry {
 pub(crate) struct Stamp {
     /// The disk and the number of the file on it, which a new file with the
     /// same name does not have.
-    id: (u64, u64),
+    pub(crate) id: (u64, u64),
     /// Files and folders, with the entry itself.
     items: u64,
     /// Unlike the size of an entry, it counts every hard link, so it does not

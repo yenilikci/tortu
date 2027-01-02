@@ -5,7 +5,7 @@
 //! the user may remove a file because of the answer, so it has to be right.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
@@ -134,12 +134,16 @@ impl Copies {
 fn run(files: Vec<PathBuf>, events: &Sender<Event>) -> Result<(), SendError<Event>> {
     let mut lengths: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     let mut stamps = HashMap::new();
+    let mut ids = HashSet::new();
     for path in files {
         // Before anything is read, so that a later change shows.
         let stamp = scan::stamp(&path).ok().flatten();
         if let (Some(length), Some(stamp)) = (length(&path), stamp) {
-            stamps.insert(path.clone(), stamp);
-            lengths.entry(length).or_default().push(path);
+            // The same file can be in two places, and is no copy of itself.
+            if ids.insert(stamp.id) {
+                stamps.insert(path.clone(), stamp);
+                lengths.entry(length).or_default().push(path);
+            }
         }
     }
     lengths.retain(|_, files| files.len() > 1);
@@ -234,6 +238,17 @@ mod tests {
         while copies.percent.is_some() {
             copies.receive();
         }
+    }
+
+    #[test]
+    fn a_file_is_no_copy_of_itself() {
+        let root = tempdir().unwrap();
+        let [one, again] = ["one", "again"].map(|name| root.path().join(name));
+        fs::write(&one, vec![7; LENGTH]).unwrap();
+        fs::hard_link(&one, &again).unwrap();
+        let mut copies = Copies::start(root.path(), vec![one.clone(), again]).unwrap();
+        wait(&mut copies);
+        assert!(!copies.groups.has(&one));
     }
 
     #[test]

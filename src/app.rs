@@ -228,7 +228,9 @@ impl App {
         let is_known = copies.is_some_and(|it| folder.starts_with(&it.folder));
         if !is_known && !self.is_scanning && self.past.is_none() {
             let large = self.tank.entries().flat_map(|entry| &entry.large);
-            let files = large.filter(|it| !it.is_dir).map(|it| it.path.clone());
+            let files = large
+                .filter(|it| !it.is_dir && !self.basket.is_in_trash(&it.path))
+                .map(|it| it.path.clone());
             self.copies = Some(Copies::start(folder, files.collect())?);
         }
         if self.copies.as_mut().is_some_and(Copies::receive) {
@@ -909,6 +911,31 @@ mod tests {
             assert_eq!(clean_up(&mut app), Some((moved, 1)), "{change}");
             assert!(copy.exists() || stays.exists(), "{change}");
         }
+    }
+
+    #[test]
+    fn a_copy_in_the_trash_is_not_the_one_that_stays() {
+        let (mut app, _root) = sample();
+        let folder = app.folder.clone();
+        app.basket = Basket::new(folder.clone(), Trash::new(&folder, None, false));
+        for name in ["film.mp4", "film (1).mp4"] {
+            fs::write(folder.join(name), vec![7; 11_000_000]).unwrap();
+        }
+        for moved in [Some((1, 0)), None] {
+            app.copies = None;
+            app.go(&folder, None);
+            write(&mut app, "/=");
+            wait(&mut app);
+            compare(&mut app);
+            press(&mut app, &[KeyCode::Enter]);
+            write(&mut app, "n");
+            assert_eq!(app.basket.items().is_empty(), moved.is_none());
+            if moved.is_some() {
+                assert_eq!(clean_up(&mut app), moved);
+                press(&mut app, &[KeyCode::Enter, KeyCode::Esc]);
+            }
+        }
+        assert!(folder.join("film.mp4").exists());
     }
 
     #[test]
