@@ -1,6 +1,6 @@
 [package]
 name = "tortu"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # Oldest Rust this crate supports; scripts/check.sh checks it. ratatui
 # 0.30 needs 1.88. Raise it only when you need a newer feature: the resolver
