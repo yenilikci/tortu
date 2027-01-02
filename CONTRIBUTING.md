@@ -22,7 +22,7 @@ Thanks for your interest in tortu.
 4. Commit in English with [Conventional Commits](https://www.conventionalcommits.org/): `feat: ...`, `fix: ...`, `docs: ...`, `chore: ...`. Mark a breaking change with `!`, for example `feat!: ...`.
 5. Open a pull request and fill in the template.
 
-There is no CI. The script is the only check, so a pull request must pass it on your machine.
+GitHub runs the linter and the tests on macOS and Linux for each pull request. Only the script has the other checks, so a pull request must pass it on your machine too.
 
 ## Code rules
 
@@ -43,12 +43,3 @@ By contributing, you agree that your work is licensed under the project's licenc
 3. Run `scripts/check.sh`, commit and merge to `main`.
 4. Publish that commit with `cargo publish`.
 5. Tag it and create the GitHub release: `git tag v0.1.0 && git push origin v0.1.0 && gh release create v0.1.0 --generate-notes`.
-
-### Before the repository goes public
-
-Delete this checklist once it is done.
-
-- [ ] In Settings, turn off GitHub Actions, and turn on secret scanning, push protection, private vulnerability reporting and Dependabot alerts. SECURITY.md and the issue forms link to the private reporting form.
-- [ ] Protect `main`: require pull requests.
-- [ ] Scan the history for secrets with [gitleaks](https://github.com/gitleaks/gitleaks) (`gitleaks git`) and check it for personal data.
-- [ ] Check that commits use your GitHub `noreply` address: `git log --format='%ae%n%ce' | sort -u`.
