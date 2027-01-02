@@ -121,6 +121,7 @@ mod tests {
         Item {
             path: format!("/{}", name.trim_end_matches('/')).into(),
             entry: Entry::example(name, 1_000_000, 0),
+            copies: Vec::new(),
         }
     }
 

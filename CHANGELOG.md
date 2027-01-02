@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- A file that `N` put into the basket as a copy stays where it is if its last copy changed or is gone since they were compared. Before, the only file with that content could move to the Trash.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

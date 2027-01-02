@@ -15,17 +15,23 @@ use std::{
     thread,
 };
 
+use crate::scan::{self, Stamp};
+
 /// How much of a file is in the memory at once.
 const PART: u64 = 256 * 1024;
 
-/// Files that have a copy, each with the number of its group.
+/// Files that have a copy, each with the number of its group and its stamp from
+/// before the comparison.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Groups(HashMap<PathBuf, usize>);
+pub(crate) struct Groups(HashMap<PathBuf, (usize, Stamp)>);
 
 impl Groups {
-    fn add(&mut self, group: Vec<PathBuf>) {
-        let number = self.0.values().max().map_or(0, |last| last + 1);
-        self.0.extend(group.into_iter().map(|path| (path, number)));
+    fn add(&mut self, group: Vec<(PathBuf, Stamp)>) {
+        let last = self.0.values().map(|(number, _)| number).max();
+        let number = last.map_or(0, |last| last + 1);
+        let group = group.into_iter();
+        self.0
+            .extend(group.map(|(path, stamp)| (path, (number, stamp))));
     }
 
     pub(crate) fn has(&self, path: &Path) -> bool {
@@ -34,12 +40,18 @@ impl Groups {
 
     /// The other files with the content of `path`, in the order of their names.
     pub(crate) fn others(&self, path: &Path) -> Vec<&Path> {
-        let group = self.0.get(path);
-        let same = self.0.iter().filter(|(_, other)| Some(*other) == group);
-        let others = same.map(|(other, _)| other.as_path());
-        let mut others: Vec<_> = others.filter(|other| *other != path).collect();
+        let same = self.group(path).map(|(other, _)| other);
+        let mut others: Vec<_> = same.filter(|other| *other != path).collect();
         others.sort_unstable();
         others
+    }
+
+    /// All files with the content of `path`, as they were when they were
+    /// compared.
+    pub(crate) fn group(&self, path: &Path) -> impl Iterator<Item = (&Path, Stamp)> {
+        let number = self.0.get(path).map(|(number, _)| *number);
+        let same = self.0.iter().filter(move |(_, it)| Some(it.0) == number);
+        same.map(|(path, (_, stamp))| (path.as_path(), *stamp))
     }
 
     /// Forgets what is not in its place any more, and files whose last copy it
@@ -47,10 +59,10 @@ impl Groups {
     fn forget(&mut self, gone: &Path) {
         self.0.retain(|path, _| !path.starts_with(gone));
         let mut counts = HashMap::new();
-        for group in self.0.values() {
+        for (group, _) in self.0.values() {
             *counts.entry(*group).or_insert(0) += 1;
         }
-        self.0.retain(|_, group| counts[group] > 1);
+        self.0.retain(|_, (group, _)| counts[group] > 1);
     }
 }
 
@@ -59,7 +71,7 @@ enum Event {
     /// How much of the work is done.
     Percent(u64),
     /// Files with the same content.
-    Group(Vec<PathBuf>),
+    Group(Vec<(PathBuf, Stamp)>),
 }
 
 /// The copies in a folder. Dropping it stops the thread that compares.
@@ -121,8 +133,12 @@ impl Copies {
 /// Reports the groups of equal files, the longest files first.
 fn run(files: Vec<PathBuf>, events: &Sender<Event>) -> Result<(), SendError<Event>> {
     let mut lengths: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    let mut stamps = HashMap::new();
     for path in files {
-        if let Some(length) = length(&path) {
+        // Before anything is read, so that a later change shows.
+        let stamp = scan::stamp(&path).ok().flatten();
+        if let (Some(length), Some(stamp)) = (length(&path), stamp) {
+            stamps.insert(path.clone(), stamp);
             lengths.entry(length).or_default().push(path);
         }
     }
@@ -148,6 +164,8 @@ fn run(files: Vec<PathBuf>, events: &Sender<Event>) -> Result<(), SendError<Even
             start = end;
         }
         for group in groups {
+            let group = group.into_iter().map(|path| (stamps[&path], path));
+            let group = group.map(|(stamp, path)| (path, stamp)).collect();
             events.send(Event::Group(group))?;
         }
     }

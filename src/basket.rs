@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
     format, history,
-    scan::{self, Entry},
+    scan::{self, Entry, Stamp},
     trash::Trash,
 };
 
@@ -59,6 +59,8 @@ pub(crate) enum Refusal {
     Inside(String),
     #[error("it changed after the scan, or it is gone")]
     Changed,
+    #[error("it or its last copy changed after they were compared")]
+    LastCopy,
     #[error("{0}")]
     System(#[from] io::Error),
 }
@@ -68,6 +70,9 @@ pub(crate) enum Refusal {
 pub(crate) struct Item {
     pub(crate) path: PathBuf,
     pub(crate) entry: Entry,
+    /// If it may only move because it has copies: where they are, and as what
+    /// they were compared.
+    pub(crate) copies: Vec<(PathBuf, Stamp)>,
 }
 
 #[derive(Debug)]
@@ -139,11 +144,44 @@ impl Basket {
             self.take_out(index);
             return Ok(());
         }
+        self.put(path, entry, Vec::new())
+    }
+
+    /// Puts an entry into the basket that moves only if one of its copies stays.
+    /// `group` has the entry and its copies, as they were when they were compared.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the entry has to stay where it is.
+    pub(crate) fn put_copy(
+        &mut self,
+        path: PathBuf,
+        entry: &Entry,
+        mut group: Vec<(PathBuf, Stamp)>,
+    ) -> Result<(), Refusal> {
+        let all = group.len();
+        group.retain(|it| *it != (path.clone(), entry.stamp));
+        if group.len() == all {
+            return Err(Refusal::LastCopy);
+        }
+        self.put(path, entry, group)
+    }
+
+    fn put(
+        &mut self,
+        path: PathBuf,
+        entry: &Entry,
+        copies: Vec<(PathBuf, Stamp)>,
+    ) -> Result<(), Refusal> {
         self.check(&path, entry)?;
         // What is inside moves with it, and must not count twice.
         self.items.retain(|item| !item.path.starts_with(&path));
         let entry = entry.clone();
-        self.items.push(Item { path, entry });
+        self.items.push(Item {
+            path,
+            entry,
+            copies,
+        });
         self.items.sort_by_key(|item| Reverse(item.entry.bytes));
         Ok(())
     }
@@ -213,6 +251,12 @@ impl Basket {
         let stamp = scan::stamp(&item.path).ok().flatten();
         if stamp != Some(item.entry.stamp) {
             return Err(Refusal::Changed);
+        }
+        let stays = |(path, stamp): &(PathBuf, Stamp)| {
+            !self.holds(path) && scan::stamp(path).ok().flatten() == Some(*stamp)
+        };
+        if !item.copies.is_empty() && !item.copies.iter().any(stays) {
+            return Err(Refusal::LastCopy);
         }
         Ok(self.trash.take(&item.path)?)
     }

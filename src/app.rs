@@ -366,7 +366,15 @@ impl App {
             if copies.is_some_and(is_last) {
                 continue;
             }
-            match self.basket.toggle(&self.folder, entry) {
+            let result = match copies {
+                Some(copies) => {
+                    let group = copies.group(&path).map(|(it, stamp)| (it.into(), stamp));
+                    let group = group.collect();
+                    self.basket.put_copy(path, entry, group)
+                }
+                None => self.basket.toggle(&self.folder, entry),
+            };
+            match result {
                 Ok(()) => (count, bytes) = (count + 1, bytes + entry.bytes),
                 Err(refusal) => stayed.push(refusal),
             }
@@ -853,6 +861,54 @@ mod tests {
         press(&mut app, &[KeyCode::Enter, KeyCode::Esc]);
         app.compare().unwrap();
         assert!(app.copies.is_none(), "it ends with the search");
+    }
+
+    #[test]
+    fn never_moves_the_last_copy() {
+        let content = vec![7; 11_000_000];
+        for change in ["edited", "gone", "in the basket", "edited before the net"] {
+            let (mut app, _root) = sample();
+            let folder = app.folder.clone();
+            let [stays, copy] = ["film.mp4", "film (1).mp4"].map(|name| folder.join(name));
+            for path in [&stays, &copy] {
+                fs::write(path, &content).unwrap();
+            }
+            app.go(&folder, None);
+            write(&mut app, "/=");
+            wait(&mut app);
+            compare(&mut app);
+            press(&mut app, &[KeyCode::Enter]);
+            if change == "edited before the net" {
+                fs::write(&copy, vec![8; 11_000_000]).unwrap();
+                app.go(&folder, None);
+                wait(&mut app);
+                app.listen();
+                write(&mut app, "n");
+                assert!(!app.basket.holds(&copy), "it is not a copy any more");
+                assert!(message(&app).contains("it or its last copy changed"));
+                continue;
+            }
+            write(&mut app, "n");
+            assert!(app.basket.holds(&copy) && !app.basket.holds(&stays));
+            let moved = match change {
+                "edited" => {
+                    fs::write(&stays, vec![8; 11_000_000]).unwrap();
+                    0
+                }
+                "gone" => {
+                    fs::remove_file(&stays).unwrap();
+                    0
+                }
+                _ => {
+                    let entry = app.tank.entries().find(|it| it.name == "film.mp4");
+                    let entry = entry.unwrap().clone();
+                    app.basket.toggle(&folder, &entry).unwrap();
+                    1
+                }
+            };
+            assert_eq!(clean_up(&mut app), Some((moved, 1)), "{change}");
+            assert!(copy.exists() || stays.exists(), "{change}");
+        }
     }
 
     #[test]
